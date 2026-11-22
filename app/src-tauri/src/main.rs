@@ -76,6 +76,7 @@ struct AppOverview {
     launched_cage_app_ids: Vec<String>,
     verge_import_available: bool,
     is_elevated: bool,
+    launch_at_login: bool,
 }
 
 pub(crate) fn region_from_node_name(name: &str) -> Option<String> {
@@ -222,6 +223,7 @@ fn build_overview(app: &tauri::AppHandle, state: &RuntimeState) -> Result<AppOve
         launched_cage_app_ids: launched_ids(state),
         verge_import_available: migrate::has_verge_config(),
         is_elevated: firewall::is_elevated(),
+        launch_at_login: sysproxy::read_launch_at_login(),
     })
 }
 
@@ -721,6 +723,15 @@ async fn update_settings(
                 need_restart = true;
             }
         }
+        if let Some(v) = patch.auto_start_core {
+            cfg.auto_start_core = v;
+        }
+        if let Some(v) = patch.start_minimized {
+            cfg.start_minimized = v;
+        }
+        if let Some(v) = patch.show_widget_on_start {
+            cfg.show_widget_on_start = v;
+        }
         store::save(&path, &cfg)?;
         cfg.clone()
     };
@@ -868,6 +879,14 @@ fn clear_logs(state: State<'_, RuntimeState>) -> Result<logger::LogsSnapshot, St
 #[tauri::command]
 fn open_logs_folder(state: State<'_, RuntimeState>) -> Result<(), String> {
     state.logger.open_folder()
+}
+
+#[tauri::command]
+fn set_launch_at_login(app: tauri::AppHandle, state: State<'_, RuntimeState>, enabled: bool) -> Result<AppOverview, String> {
+    let actual = sysproxy::set_launch_at_login(enabled)?;
+    state.gatekeeper.push_log("info", if actual { "已开启开机自启" } else { "已关闭开机自启" });
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
 }
 
 #[tauri::command]
@@ -1411,10 +1430,10 @@ fn main() {
                     }
                 });
 
-                // Auto-start built-in Mihomo if user already configured nodes and core binary exists
+                // Auto-start built-in Mihomo if user enabled auto-start, configured nodes, and core binary exists
                 let has_nodes = auto_cfg.resolve_active_exit().is_some() || !auto_cfg.collect_relay_proxies().is_empty();
                 let has_bin = mihomo_core::find_core_binary(&auto_dir, auto_cfg.core_binary_override.as_deref()).is_some();
-                if has_nodes && has_bin {
+                if auto_cfg.auto_start_core && has_nodes && has_bin {
                     if let Some(st) = auto_app.try_state::<RuntimeState>() {
                         let mihomo_ref = Arc::clone(&st.mihomo);
                         let c = auto_cfg.clone();
@@ -1551,6 +1570,12 @@ fn main() {
                 }
             });
 
+            if initial_cfg.start_minimized {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.hide();
+                }
+            }
+
             if let (Some(widget), Ok(Some(monitor))) = (app.get_webview_window("widget"), app.primary_monitor()) {
                 if let Ok(size) = widget.outer_size() {
                     let work = monitor.work_area();
@@ -1558,6 +1583,9 @@ fn main() {
                     let x = (work.position.x + work.size.width as i32 - size.width as i32 - margin).max(work.position.x);
                     let y = (work.position.y + work.size.height as i32 - size.height as i32 - margin).max(work.position.y);
                     let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
+                }
+                if !initial_cfg.show_widget_on_start {
+                    let _ = widget.hide();
                 }
             }
 
@@ -1660,6 +1688,7 @@ fn main() {
             get_logs,
             clear_logs,
             open_logs_folder,
+            set_launch_at_login,
             set_system_proxy,
             probe_now,
             drill_trip,

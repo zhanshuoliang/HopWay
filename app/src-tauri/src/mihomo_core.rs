@@ -505,6 +505,15 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         vs("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
     ];
 
+    // Keep direct China IP literals (e.g. Remote-SSH to domestic Tencent/Aliyun servers like
+    // 106.52.x.x:22, domestic DB/Redis/GitLab) DIRECT even when initiated from Antigravity/Codex/Devin!
+    // Uses `,no-resolve` so domain-based overseas AI APIs incur zero DNS lookup here and still hit
+    // `HopWay-Static` right below; also resolves port-22 SSH hostnames against `geoip-cn`.
+    if mrs_ready && cfg.daily_mode != "global" {
+        rules.push(vs("RULE-SET,geoip-cn,DIRECT,no-resolve"));
+        rules.push(vs("AND,((DST-PORT,22),(RULE-SET,geoip-cn)),DIRECT"));
+    }
+
     // Zero-firewall AI Cage kernel safety net: pin all built-in AI client processes to HopWay-Static
     // (rejecting UDP/QUIC/WebRTC) regardless of daily_mode (even if daily_mode == "direct").
     for proc_name in AI_CAGE_PROCESSES {
@@ -625,6 +634,8 @@ impl MihomoManager {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
             let _ = child.wait();
+            drop(guard);
+            flush_windows_dns_cache();
         }
     }
 
@@ -763,9 +774,9 @@ impl MihomoManager {
             return Err(msg);
         }
         *self.last_error.lock().unwrap() = None;
-        if cfg.tun_enabled && crate::firewall::is_elevated() {
-            flush_windows_dns_cache();
-        }
+        // Always flush OS DNS cache on core start/restart (especially when toggling TUN off)
+        // so stale 198.18.0.x Fake-IP entries never blackhole Antigravity/browsers.
+        flush_windows_dns_cache();
 
         Ok(self.status(cfg, app_data_dir))
     }
@@ -1157,5 +1168,20 @@ mod tests {
 
         assert!(loop_pos < ag_udp_pos && ag_udp_pos < ag_pos);
         assert!(ag_pos < direct_pos && devin_pos < direct_pos && claude_pos < direct_pos && codex_pos < direct_pos);
+
+        // When MRS geodata is present, raw China IPs (e.g. SSH 106.52.x.x:22) must bypass AI process pinning
+        let gdir = geodata_dir(tmp.path());
+        fs::create_dir_all(&gdir).unwrap();
+        for (file, _) in MRS_FILES {
+            fs::write(gdir.join(file), b"dummy-mrs-bytes").unwrap();
+        }
+        let yaml_mrs = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc_mrs: Value = serde_yaml::from_str(&yaml_mrs).unwrap();
+        let rules_mrs: Vec<&str> = doc_mrs.get("rules").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        let cn_ip_pos = rules_mrs.iter().position(|r| *r == "RULE-SET,geoip-cn,DIRECT,no-resolve").unwrap();
+        let cn_ssh_pos = rules_mrs.iter().position(|r| *r == "AND,((DST-PORT,22),(RULE-SET,geoip-cn)),DIRECT").unwrap();
+        let ag_pos_mrs = rules_mrs.iter().position(|r| *r == "PROCESS-NAME,Antigravity.exe,HopWay-Static").unwrap();
+        assert!(cn_ip_pos < ag_pos_mrs && cn_ssh_pos < ag_pos_mrs);
     }
 }
