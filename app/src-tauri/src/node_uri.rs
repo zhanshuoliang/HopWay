@@ -373,7 +373,49 @@ fn parse_yaml_node(text: &str) -> Result<Parsed, String> {
     Ok(Parsed { name, map })
 }
 
-// Turn a pasted share link or YAML fragment into one outbound proxy mapping.
+fn parse_socks(body: &str) -> Result<Parsed, String> {
+    let (body, name) = split_name(body);
+    let url = url::Url::parse(&format!("socks5://{body}")).map_err(|_| "socks5 链接无效")?;
+    let host = url.host_str().ok_or("socks5 缺少服务器")?.to_owned();
+    let port = url.port().ok_or("socks5 缺少端口")?;
+    let mut map = Mapping::new();
+    map.insert(key("type"), s("socks5"));
+    map.insert(key("server"), s(&host));
+    map.insert(key("port"), n(port));
+    if !url.username().is_empty() {
+        map.insert(key("username"), s(&percent(url.username())));
+    }
+    if let Some(pass) = url.password() {
+        map.insert(key("password"), s(&percent(pass)));
+    }
+    map.insert(key("udp"), Value::Bool(false));
+    Ok(Parsed { name: name.unwrap_or(host), map })
+}
+
+// Parse LinkStatic / ISP shorthand `host:port:username:password` (single line).
+fn parse_quad_socks5(text: &str) -> Option<Parsed> {
+    if text.contains('\n') || text.contains('\r') || text.contains(' ') {
+        return None;
+    }
+    let mut parts = text.splitn(4, ':');
+    let host = parts.next()?.trim();
+    let port: u16 = parts.next()?.trim().parse().ok()?;
+    let user = parts.next()?;
+    let pass = parts.next()?;
+    if !host_ok(host) || port == 0 || user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    let mut map = Mapping::new();
+    map.insert(key("type"), s("socks5"));
+    map.insert(key("server"), s(host));
+    map.insert(key("port"), n(port));
+    map.insert(key("username"), s(user));
+    map.insert(key("password"), s(pass));
+    map.insert(key("udp"), Value::Bool(false));
+    Some(Parsed { name: host.to_owned(), map })
+}
+
+// Turn a pasted share link, `IP:Port:User:Pass` shorthand, or YAML fragment into one outbound proxy mapping.
 pub fn parse_node(input: &str) -> Result<Value, String> {
     let text = input.trim();
     if text.is_empty() || text.len() > 64 * 1024 { return Err("节点内容为空或过长".into()); }
@@ -387,8 +429,11 @@ pub fn parse_node(input: &str) -> Result<Value, String> {
             "hysteria2" | "hy2" => parse_hysteria2(body)?,
             "hysteria" => parse_hysteria(body)?,
             "tuic" => parse_tuic(body)?,
+            "socks5" | "socks" | "socks5h" => parse_socks(body)?,
             _ => return Err(format!("暂不支持的链接类型 {scheme}://，可改用 YAML 粘贴节点")),
         }
+    } else if let Some(quad) = parse_quad_socks5(text) {
+        quad
     } else { parse_yaml_node(text)? };
     finish(parsed)
 }
@@ -447,6 +492,22 @@ mod tests {
         assert_eq!(field(&y, "type").and_then(Value::as_str), Some("socks5"));
         let list = parse_link_list(b"ss://YWVzLTI1Ni1nY206cEBoLmNvbTo0NDM=\ntrojan://p@t.example:443\n").unwrap();
         assert_eq!(list.len(), 2);
+    }
+    #[test]
+    fn parses_socks5_uri_and_linkstatic_quad_format() {
+        let uri = parse_node("socks5://myuser:mypass@203.0.113.10:10808#LinkStatic%20Tokyo").unwrap();
+        assert_eq!(field(&uri, "type").and_then(Value::as_str), Some("socks5"));
+        assert_eq!(field(&uri, "server").and_then(Value::as_str), Some("203.0.113.10"));
+        assert_eq!(field(&uri, "port").and_then(Value::as_u64), Some(10808));
+        assert_eq!(field(&uri, "username").and_then(Value::as_str), Some("myuser"));
+        assert_eq!(field(&uri, "password").and_then(Value::as_str), Some("mypass"));
+        assert_eq!(field(&uri, "name").and_then(Value::as_str), Some("LinkStatic Tokyo"));
+
+        let quad = parse_node("203.0.113.10:10808:ls_user:ls_pass").unwrap();
+        assert_eq!(field(&quad, "type").and_then(Value::as_str), Some("socks5"));
+        assert_eq!(field(&quad, "server").and_then(Value::as_str), Some("203.0.113.10"));
+        assert_eq!(field(&quad, "username").and_then(Value::as_str), Some("ls_user"));
+        assert_eq!(field(&quad, "password").and_then(Value::as_str), Some("ls_pass"));
     }
     #[test]
     fn rejects_garbage() {
