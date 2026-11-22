@@ -149,6 +149,12 @@ pub struct HopWayConfig {
     pub core_binary_override: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_true")]
+    pub auto_start_core: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub show_widget_on_start: bool,
     #[serde(default = "default_caged_apps")]
     pub caged_apps: Vec<CagedAppConfig>,
 }
@@ -254,6 +260,9 @@ impl Default for HopWayConfig {
             custom_daily_rules: Vec::new(),
             core_binary_override: None,
             theme: default_theme(),
+            auto_start_core: true,
+            start_minimized: false,
+            show_widget_on_start: true,
             caged_apps: default_caged_apps(),
         }
     }
@@ -321,6 +330,9 @@ pub struct StoreView {
     pub custom_daily_rules: Vec<String>,
     pub core_binary_override: Option<String>,
     pub theme: String,
+    pub auto_start_core: bool,
+    pub start_minimized: bool,
+    pub show_widget_on_start: bool,
     pub caged_apps: Vec<CagedAppConfig>,
 }
 
@@ -379,6 +391,9 @@ pub struct SettingsPatch {
     pub custom_daily_rules: Option<Vec<String>>,
     pub theme: Option<String>,
     pub daily_port: Option<u16>,
+    pub auto_start_core: Option<bool>,
+    pub start_minimized: Option<bool>,
+    pub show_widget_on_start: Option<bool>,
 }
 
 // ---------------- Helpers ----------------
@@ -1227,6 +1242,9 @@ impl HopWayConfig {
             custom_daily_rules: self.custom_daily_rules.clone(),
             core_binary_override: self.core_binary_override.clone(),
             theme: self.theme.clone(),
+            auto_start_core: self.auto_start_core,
+            start_minimized: self.start_minimized,
+            show_widget_on_start: self.show_widget_on_start,
             caged_apps: self.caged_apps.clone(),
         }
     }

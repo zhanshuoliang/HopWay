@@ -263,3 +263,91 @@ mod platform {
 }
 
 pub use platform::{read_status, SystemProxyGuard};
+
+// ---------------- Cross-Platform Launch at Login (开机自启) ----------------
+
+pub fn read_launch_at_login() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::{HKEY_CURRENT_USER, KEY_READ}, RegKey};
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(key) = root.open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_READ) else {
+            return false;
+        };
+        let val: String = key.get_value("HopWay").unwrap_or_default();
+        !val.trim().is_empty()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let plist = std::path::PathBuf::from(home).join("Library/LaunchAgents/com.kuaige.hopway.plist");
+            return plist.is_file();
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::{HKEY_CURRENT_USER, KEY_WRITE}, RegKey};
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = root
+            .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+            .map_err(|_| "无法访问 Windows 开机自启注册表项")?;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|_| "无法获取 HopWay 程序路径")?;
+            let value = format!("\"{}\"", exe.to_string_lossy());
+            key.set_value("HopWay", &value).map_err(|_| "写入 Windows 开机自启失败")?;
+        } else {
+            let _ = key.delete_value("HopWay");
+        }
+        let _ = KEY_WRITE;
+        Ok(read_launch_at_login())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or("找不到用户主目录")?;
+        let agents_dir = std::path::PathBuf::from(home).join("Library/LaunchAgents");
+        let plist_path = agents_dir.join("com.kuaige.hopway.plist");
+        if enabled {
+            std::fs::create_dir_all(&agents_dir).map_err(|_| "无法创建 LaunchAgents 目录")?;
+            let exe = std::env::current_exe().map_err(|_| "无法获取 HopWay 程序路径")?;
+            let exe_xml = exe
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kuaige.hopway</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe_xml}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&plist_path, plist.as_bytes()).map_err(|_| "写入 macOS 开机自启配置失败")?;
+        } else if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+        }
+        Ok(read_launch_at_login())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}

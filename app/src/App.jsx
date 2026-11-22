@@ -5,10 +5,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   IconAdjustmentsHorizontal, IconAlertTriangleFilled, IconArrowRight, IconArrowsShuffle,
   IconBoltFilled, IconCheck, IconChevronRight, IconCompass, IconCopy, IconCpu,
-  IconExternalLink, IconFileText, IconFolder, IconFolderOpen, IconGauge, IconLoader2,
-  IconLock, IconMinus, IconPalette, IconPencil, IconPlayerPauseFilled,
-  IconPlayerPlayFilled, IconPlus, IconRefresh, IconSearch, IconShieldCheck,
-  IconSquare, IconStar, IconStarFilled, IconTool, IconTrash, IconWorld, IconX,
+  IconDeviceDesktop, IconExternalLink, IconFileText, IconFolder, IconFolderOpen, IconGauge,
+  IconLoader2, IconLock, IconMinus, IconMoon, IconMoonFilled, IconPalette, IconPencil,
+  IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlus, IconRefresh, IconSearch, IconSettings,
+  IconShieldCheck, IconSquare, IconStar, IconStarFilled, IconSun, IconSunFilled, IconTrash,
+  IconWorld, IconX,
 } from "@tabler/icons-react";
 import "flag-icons/css/flag-icons.min.css";
 import flagCountries from "flag-icons/country.json";
@@ -61,6 +62,9 @@ const DEMO_OVERVIEW = {
     customDailyRules: [],
     coreBinaryOverride: null,
     theme: "light",
+    autoStartCore: true,
+    startMinimized: false,
+    showWidgetOnStart: true,
     cagedApps: [
       { id: "antigravity", name: "Antigravity", kind: "antigravity", exePath: "%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
       { id: "claude-desktop", name: "Claude Desktop", kind: "claude_desktop", exePath: "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
@@ -89,6 +93,7 @@ const DEMO_OVERVIEW = {
   launchedCageAppIds: [],
   vergeImportAvailable: true,
   isElevated: true,
+  launchAtLogin: false,
 };
 
 function AiAppIcon({ kind, name, iconSrc, accent }) {
@@ -210,14 +215,21 @@ function resolveTheme(mode) {
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+const SEED_OPTIONS = [
+  { id: "blue", label: "海蓝", color: "#1a73e8" },
+  { id: "rose", label: "柔粉玫瑰", color: "#c93b6b" },
+  { id: "terracotta", label: "暖陶土", color: "#c2542b" },
+  { id: "emerald", label: "翡翠绿", color: "#0b7a54" },
+  { id: "violet", label: "靛紫", color: "#5b46d6" },
+];
+
 const RAIL_ITEMS = [
   { id: "dashboard", label: "仪表盘", icon: IconGauge },
   { id: "proxies", label: "代理", icon: IconWorld },
   { id: "ai-cage", label: "AI Cage", icon: IconCpu },
-  { id: "process", label: "进程保护", icon: IconShieldCheck },
   { id: "profiles", label: "配置", icon: IconFolder },
   { id: "logs", label: "日志", icon: IconFileText },
-  { id: "tools", label: "工具", icon: IconTool },
+  { id: "settings", label: "设置", icon: IconSettings },
 ];
 
 export function App() {
@@ -244,6 +256,7 @@ export function App() {
   const [pendingDelayNodes, setPendingDelayNodes] = useState(() => new Set());
   const [refreshingSubId, setRefreshingSubId] = useState(null);
   const [manualPinInput, setManualPinInput] = useState("");
+  const [dailyPortInput, setDailyPortInput] = useState("7897");
   const wasDraggedRef = useRef(false);
 
   // Persistent Logs tab state
@@ -312,19 +325,20 @@ export function App() {
       const data = await invoke("get_overview");
       setOverview(data);
       setManualPinInput(data.store.manualPinnedIp || "");
+      setDailyPortInput(String(data.store.dailyPort || 7897));
     } catch (err) {
       showToast(String(err));
     }
   }, [showToast]);
 
   useEffect(() => {
-    if (!native || widgetView || !["process", "tools", "ai-cage"].includes(page)) return;
+    if (!native || widgetView || !["settings", "ai-cage"].includes(page)) return;
     let active = true;
     // Audit legacy and optional process rules outside the normal launch path.
     invoke("list_firewall_rules").then((rules) => {
       if (active) setFirewallRules(rules);
     }).catch((err) => {
-      if (active && (activeSheet === "firewall" || page === "process")) showToast(String(err));
+      if (active && activeSheet === "firewall") showToast(String(err));
     });
     return () => { active = false; };
   }, [page, activeSheet, firewallRevision, showToast]);
@@ -1465,9 +1479,16 @@ export function App() {
                 <div className="fc-page-head">
                   <h1 className="fc-page-title">AI Cage</h1>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button className="fc-btn outlined sm" onClick={() => setAppModal({ initial: null, kind: "ai_custom" })}>
+                    <button
+                      className="fc-btn outlined sm"
+                      disabled={busy || !overview.core.running}
+                      onClick={() => native && runAction(() => invoke("drill_trip"), "已触发熔断演练：连接已切断，等待连续验对自动恢复")}
+                    >
+                      演练熔断
+                    </button>
+                    <button className="fc-btn filled sm" onClick={() => setAppModal({ initial: null, kind: "ai_custom" })}>
                       <IconPlus size={15} stroke={2.3} />
-                      <span>添加其他 AI 应用</span>
+                      <span>添加应用</span>
                     </button>
                   </div>
                 </div>
@@ -1593,99 +1614,82 @@ export function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Custom Caged Apps (merged from former Process Protection page) */}
+                {(() => {
+                  const customApps = overview.store.cagedApps.filter((a) => a.kind === "custom");
+                  return (
+                    <>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                        <div className="fc-section-label" style={{ margin: 0 }}>
+                          其他自定义程序（可选独立门卫通道与进程防火墙）
+                        </div>
+                        <button className="fc-btn outlined sm" onClick={() => setAppModal({ initial: null, kind: "custom" })}>
+                          <IconPlus size={14} stroke={2.2} />
+                          <span>添加自定义程序</span>
+                        </button>
+                      </div>
+                      {customApps.length === 0 ? (
+                        <div className="fc-card tonal" style={{ padding: "14px 18px", fontSize: 13, color: "var(--m3-on-surface-variant)", marginBottom: 24 }}>
+                          如需把其他本地工具或客户端也纳入门卫代理（:17899）或单独设置进程防火墙，可点击右上角「添加自定义程序」。
+                        </div>
+                      ) : (
+                        <div className="fc-list-group" style={{ marginBottom: 24 }}>
+                          {customApps.map((app) => {
+                            const lockedInOs = firewallRules.some((r) => r.name.startsWith(`HopWay-NetCage-${app.id}-`) && r.enabled);
+                            return (
+                              <div key={app.id} className="fc-list-tile">
+                                <div className="fc-tile-left">
+                                  <div className="fc-tile-icon"><IconShieldCheck size={20} stroke={1.8} /></div>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                      <span className="fc-tile-title">{app.name}</span>
+                                      <span className={`fc-badge sm ${lockedInOs ? "ok" : "neutral"}`}>
+                                        {lockedInOs ? "防火墙已启用" : "门卫代理"}
+                                      </span>
+                                    </div>
+                                    <div className="fc-tile-sub">独立通道 · 时区 {app.timezone} · 语言 {app.lang}</div>
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 8 }} title="此自定义程序的出站规则会在 HopWay 退出后继续生效">
+                                    <span style={{ fontSize: 12, color: "var(--m3-on-surface-variant)" }}>防火墙锁</span>
+                                    <button
+                                      className={`fc-switch ${lockedInOs ? "on" : ""}`}
+                                      disabled={busy}
+                                      onClick={() => changeFirewall(
+                                        lockedInOs ? "remove_firewall_lock" : "apply_firewall_lock", { appId: app.id },
+                                        lockedInOs ? "已解锁该应用防火墙规则" : "已锁定该应用防火墙（常驻生效）",
+                                      )}
+                                    >
+                                      <span className="fc-switch-thumb">{lockedInOs ? "✓" : ""}</span>
+                                    </button>
+                                  </div>
+                                  <button
+                                    className={`fc-btn sm ${blocked ? "danger" : "filled"}`}
+                                    disabled={busy || blocked}
+                                    onClick={() => handleLaunchApp(app.id)}
+                                  >
+                                    {blocked ? gateVis.label : "安全启动"}
+                                  </button>
+                                  <button className="fc-icon-btn" title="编辑路径与环境参数" onClick={() => setAppModal({ initial: app })}>
+                                    <IconPencil size={16} stroke={1.85} />
+                                  </button>
+                                  <button className="fc-icon-btn" title="移除应用" onClick={() => native && runAction(() => invoke("remove_caged_app", { appId: app.id }), "已移出列表")}>
+                                    <IconTrash size={16} stroke={1.85} />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </>
             );
           })()}
-
-          {/* ==================== PAGE 3: PROCESS PROTECTION (NET CAGE) ==================== */}
-          {page === "process" && (
-            <>
-              <div className="fc-page-head">
-                <h1 className="fc-page-title">进程保护（Net Cage）</h1>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button className="fc-btn outlined sm" disabled={busy || !overview.core.running} onClick={() => native && runAction(() => invoke("drill_trip"), "已触发熔断演练：连接已切断，等待连续验对自动恢复")}>
-                    演练熔断
-                  </button>
-                  <button className="fc-btn filled sm" onClick={() => setAppModal({ initial: null })}>
-                    <IconPlus size={15} stroke={2.3} />
-                    <span>添加应用</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="fc-card tonal" style={{ padding: "14px 18px", marginBottom: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>
-                  门卫监听 <span className="mono">127.0.0.1:{overview.store.cagePort}</span> · 当前 {overview.gate.activeConnections} 条活跃连接 · 出口异常时切断门卫连接
-                </div>
-                <span className={`fc-badge sm ${gateVis.cls}`}>{gateVis.label}</span>
-              </div>
-
-              <div className="fc-list-group">
-                {overview.store.cagedApps.map((app) => {
-                  const lockedInOs = firewallRules.some((r) => r.name.startsWith(`HopWay-NetCage-${app.id}-`) && r.enabled);
-                  const blocked = overview.gate.state !== "open";
-                  return (
-                    <div key={app.id} className="fc-list-tile">
-                      <div className="fc-tile-left">
-                        <div className="fc-tile-icon">
-                          {app.kind === "clean_browser" ? <IconCompass size={22} stroke={1.8} /> : <IconShieldCheck size={22} stroke={1.8} />}
-                        </div>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                            <span className="fc-tile-title">{app.name}</span>
-                            <span className={`fc-badge sm ${lockedInOs ? "ok" : "neutral"}`}>
-                              {app.kind === "custom" ? (lockedInOs ? "防火墙已启用" : "门卫代理") : app.kind === "clean_browser" ? "独立浏览器配置" : "AI Cage 代理"}
-                            </span>
-                          </div>
-                          <div className="fc-tile-sub">
-                            {app.kind === "clean_browser"
-                              ? `${overview.detected.cleanBrowserName || "Edge/Chrome"} · 独立配置目录 · 自动禁用非代理 WebRTC UDP 与本地 DNS`
-                              : `独立通道 · 时区 ${app.timezone} · 语言 ${app.lang}`}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-                        {app.kind === "custom" && (
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }} title="此自定义程序的出站规则会在 HopWay 退出后继续生效">
-                            <span style={{ fontSize: 12, color: "var(--m3-on-surface-variant)" }}>防火墙锁</span>
-                            <button
-                              className={`fc-switch ${lockedInOs ? "on" : ""}`}
-                              disabled={busy}
-                              onClick={() => changeFirewall(
-                                lockedInOs ? "remove_firewall_lock" : "apply_firewall_lock", { appId: app.id },
-                                lockedInOs ? "已解锁该应用防火墙规则" : "已锁定该应用防火墙（常驻生效）",
-                              )}
-                            >
-                              <span className="fc-switch-thumb">{lockedInOs ? "✓" : ""}</span>
-                            </button>
-                          </div>
-                        )}
-
-                        <button
-                          className={`fc-btn sm ${blocked ? "danger" : "filled"}`}
-                          disabled={busy}
-                          onClick={() => handleLaunchApp(app.id, app.kind === "clean_browser" ? "https://ip.net.coffee/claude/" : null)}
-                        >
-                          {blocked ? "已熔断禁启" : app.kind === "clean_browser" ? "启动检测" : "安全启动"}
-                        </button>
-
-                        <button className="fc-icon-btn" title="编辑路径与环境参数" onClick={() => setAppModal({ initial: app })}>
-                          <IconPencil size={16} stroke={1.85} />
-                        </button>
-
-                        {["custom", "ai_custom"].includes(app.kind) && (
-                          <button className="fc-icon-btn" title="移除应用" onClick={() => native && runAction(() => invoke("remove_caged_app", { appId: app.id }), "已移出列表")}>
-                            <IconTrash size={16} stroke={1.85} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
 
           {/* ==================== PAGE 4: PROFILES (FLCLASH-STYLE SUBSCRIPTIONS & EXITS) ==================== */}
           {page === "profiles" && (() => {
@@ -2013,61 +2017,229 @@ export function App() {
             );
           })()}
 
-          {/* ==================== PAGE 5: TOOLS (FLCLASH GROUPED LIST + SIDE SHEETS) ==================== */}
-          {page === "tools" && (
+          {/* ==================== PAGE 5: SETTINGS (UNIFIED SETTINGS + TOOLS) ==================== */}
+          {page === "settings" && (
             <>
               <div className="fc-page-head">
-                <h1 className="fc-page-title">工具</h1>
+                <h1 className="fc-page-title">设置</h1>
               </div>
 
-              <div className="fc-section-label">外观与体验</div>
-              <div className="fc-list-group" style={{ marginBottom: 16 }}>
-                <button className="fc-list-tile clickable" onClick={() => setActiveSheet("theme")}>
-                  <div className="fc-tile-left">
-                    <div className="fc-tile-icon"><IconPalette size={20} stroke={1.8} /></div>
-                    <div>
-                      <div className="fc-tile-title">外观与主题</div>
-                      <div className="fc-tile-sub">设置浅色/深色/自动模式，以及 5 套 Material You 动态主题色</div>
-                    </div>
+              {/* Section 1: Appearance & Theme (inline) */}
+              <div className="fc-section-label">外观与主题</div>
+              <div className="fc-card" style={{ marginBottom: 18, gap: 16 }}>
+                <div style={{ display: "grid", gap: 10 }}>
+                  <div className="fc-row-label">主题模式</div>
+                  <div className="fc-mode-grid">
+                    {[
+                      ["auto", "跟随系统", IconDeviceDesktop, IconDeviceDesktop],
+                      ["light", "浅色", IconSun, IconSunFilled],
+                      ["dark", "深色", IconMoon, IconMoonFilled],
+                    ].map(([id, label, Icon, ActiveIcon]) => {
+                      const active = themeMode === id;
+                      const RenderIcon = active ? ActiveIcon : Icon;
+                      return (
+                        <button key={id} className={`fc-mode-card ${active ? "active" : ""}`} onClick={() => changeThemeMode(id)}>
+                          <RenderIcon size={20} stroke={active ? 2.1 : 1.75} />
+                          <span>{active ? `✓ ${label}` : label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
-                </button>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+                  <div>
+                    <div className="fc-row-label">动态主题色（Material You）</div>
+                    <div className="fc-row-sub">即时切换全局强调色与导航高亮色</div>
+                  </div>
+                  <div className="fc-swatches">
+                    {SEED_OPTIONS.map((item) => {
+                      const active = seed === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          className={`fc-swatch ${active ? "active" : ""}`}
+                          style={{ backgroundColor: item.color }}
+                          title={item.label}
+                          onClick={() => changeSeed(item.id)}
+                        >
+                          {active && <IconCheck size={18} stroke={2.4} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
-              <div className="fc-section-label">安全与防泄露</div>
-              <div className="fc-list-group" style={{ marginBottom: 16 }}>
-                <button className="fc-list-tile clickable" onClick={() => setActiveSheet("checkup")}>
-                  <div className="fc-tile-left">
-                    <div className="fc-tile-icon" style={{ color: "var(--m3-ok)" }}><IconShieldCheck size={20} stroke={1.8} /></div>
-                    <div>
-                      <div className="fc-tile-title">防泄露与 Claude 体检</div>
-                      <div className="fc-tile-sub">一键用纯净浏览器复测 ip.net.coffee/claude，或演练出口波动熔断</div>
-                    </div>
+              {/* Section 2: Startup & Auto-Run */}
+              <div className="fc-section-label">启动与自运行</div>
+              <div className="fc-list-group" style={{ marginBottom: 18 }}>
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">开机自启</div>
+                    <div className="fc-tile-sub">登录系统时自动启动 HopWay（Windows 注册表 / macOS LaunchAgent）</div>
                   </div>
-                  <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
-                </button>
+                  <button
+                    className={`fc-switch ${overview.launchAtLogin ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const next = !overview.launchAtLogin;
+                      if (!native) {
+                        setOverview((p) => ({ ...p, launchAtLogin: next }));
+                        return;
+                      }
+                      void runAction(() => invoke("set_launch_at_login", { enabled: next }), next ? "已开启开机自启" : "已关闭开机自启");
+                    }}
+                  >
+                    <span className="fc-switch-thumb">{overview.launchAtLogin ? "✓" : ""}</span>
+                  </button>
+                </div>
 
-                <button className="fc-list-tile clickable" onClick={() => setActiveSheet("firewall")}>
-                  <div className="fc-tile-left">
-                    <div className="fc-tile-icon"><IconLock size={20} stroke={1.8} /></div>
-                    <div>
-                      <div className="fc-tile-title">Windows 防火墙审计</div>
-                      <div className="fc-tile-sub">当前共 {fwCount} 条 HopWay-NetCage-* 常驻保护规则，支持核验与一键全清</div>
-                    </div>
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">启动时自动运行内核</div>
+                    <div className="fc-tile-sub">打开 HopWay 后自动拉起内置 Mihomo、恢复代理与静态出口校验</div>
                   </div>
-                  <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
-                </button>
+                  <button
+                    className={`fc-switch ${overview.store.autoStartCore ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const next = !overview.store.autoStartCore;
+                      if (!native) {
+                        setOverview((p) => ({ ...p, store: { ...p.store, autoStartCore: next } }));
+                        return;
+                      }
+                      void runAction(() => invoke("update_settings", { patch: { autoStartCore: next } }), next ? "已开启启动自运行内核" : "已关闭启动自运行内核");
+                    }}
+                  >
+                    <span className="fc-switch-thumb">{overview.store.autoStartCore ? "✓" : ""}</span>
+                  </button>
+                </div>
+
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">启动时静默最小化到托盘</div>
+                    <div className="fc-tile-sub">配合开机自启使用，启动后不弹出主窗口直接后台运行</div>
+                  </div>
+                  <button
+                    className={`fc-switch ${overview.store.startMinimized ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const next = !overview.store.startMinimized;
+                      if (!native) {
+                        setOverview((p) => ({ ...p, store: { ...p.store, startMinimized: next } }));
+                        return;
+                      }
+                      void runAction(() => invoke("update_settings", { patch: { startMinimized: next } }), next ? "已开启启动静默到托盘" : "已关闭启动静默到托盘");
+                    }}
+                  >
+                    <span className="fc-switch-thumb">{overview.store.startMinimized ? "✓" : ""}</span>
+                  </button>
+                </div>
+
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">启动时显示桌面悬浮窗</div>
+                    <div className="fc-tile-sub">控制贴边悬浮状态窗是否随 HopWay 启动自动显示</div>
+                  </div>
+                  <button
+                    className={`fc-switch ${overview.store.showWidgetOnStart ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const next = !overview.store.showWidgetOnStart;
+                      if (!native) {
+                        setOverview((p) => ({ ...p, store: { ...p.store, showWidgetOnStart: next } }));
+                        return;
+                      }
+                      void runAction(() => invoke("update_settings", { patch: { showWidgetOnStart: next } }), next ? "已开启启动显示悬浮窗" : "已关闭启动显示悬浮窗");
+                    }}
+                  >
+                    <span className="fc-switch-thumb">{overview.store.showWidgetOnStart ? "✓" : ""}</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="fc-section-label">网络与内核</div>
-              <div className="fc-list-group">
+              {/* Section 3: Network, Ports & Watchdog */}
+              <div className="fc-section-label">网络、端口与看门狗</div>
+              <div className="fc-list-group" style={{ marginBottom: 18 }}>
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">日常混合代理端口</div>
+                    <div className="fc-tile-sub">本机 HTTP / SOCKS5 监听端口（Net Cage 门卫固定在 :{overview.store.cagePort}）</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <input
+                      className="m3-input mono"
+                      type="number"
+                      min="1024"
+                      max="65535"
+                      style={{ width: 96, padding: "6px 10px" }}
+                      value={dailyPortInput}
+                      onChange={(e) => setDailyPortInput(e.target.value)}
+                    />
+                    <button
+                      className="fc-btn tonal sm"
+                      disabled={busy}
+                      onClick={() => {
+                        const port = Number(dailyPortInput);
+                        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+                          showToast("请输入 1024–65535 之间的有效端口");
+                          return;
+                        }
+                        if (native) void runAction(() => invoke("update_settings", { patch: { dailyPort: port } }), `日常代理端口已更新为 ${port}`);
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">出口 IP 心跳检测间隔</div>
+                    <div className="fc-tile-sub">定时验对静态出口 IP，漂移或超时即刻熔断</div>
+                  </div>
+                  <select
+                    className="m3-select"
+                    style={{ width: 120, padding: "6px 10px" }}
+                    value={overview.store.probeIntervalSecs}
+                    onChange={(e) => native && runAction(() => invoke("update_settings", { patch: { probeIntervalSecs: Number(e.target.value) } }), "心跳间隔已更新")}
+                  >
+                    <option value={10}>10 秒</option>
+                    <option value={15}>15 秒</option>
+                    <option value={30}>30 秒</option>
+                    <option value={60}>60 秒</option>
+                  </select>
+                </div>
+
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">熔断自动恢复阈值</div>
+                    <div className="fc-tile-sub">出口恢复正常后需连续验对一致才解除熔断</div>
+                  </div>
+                  <select
+                    className="m3-select"
+                    style={{ width: 120, padding: "6px 10px" }}
+                    value={overview.store.recoveryThreshold}
+                    onChange={(e) => native && runAction(() => invoke("update_settings", { patch: { recoveryThreshold: Number(e.target.value) } }), "恢复阈值已更新")}
+                  >
+                    <option value={1}>连续 1 次</option>
+                    <option value={2}>连续 2 次</option>
+                    <option value={3}>连续 3 次</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Section 4: Rules, Core & Diagnostics (merged from former Tools page) */}
+              <div className="fc-section-label">规则、内核与诊断工具</div>
+              <div className="fc-list-group" style={{ marginBottom: 24 }}>
                 <button className="fc-list-tile clickable" onClick={() => setActiveSheet("rules")}>
                   <div className="fc-tile-left">
                     <div className="fc-tile-icon"><IconWorld size={20} stroke={1.8} /></div>
                     <div>
                       <div className="fc-tile-title">国内直连与规则 (MRS)</div>
                       <div className="fc-tile-sub">
-                        {overview.core.geodataReady ? "MRS 规则集已就绪（中国网站与局域网自动直连）" : "点击下载完整 Geodata MRS 规则集"}
+                        {overview.core.geodataReady ? "MRS 规则集已就绪（geosite-cn + geoip-cn + 向日葵直连）" : "点击下载完整 Geodata MRS 规则集"}
                       </div>
                     </div>
                   </div>
@@ -2078,8 +2250,30 @@ export function App() {
                   <div className="fc-tile-left">
                     <div className="fc-tile-icon"><IconCpu size={20} stroke={1.8} /></div>
                     <div>
-                      <div className="fc-tile-title">内核、心跳策略与运行日志</div>
-                      <div className="fc-tile-sub">{overview.core.binarySource} · 心跳 {overview.store.probeIntervalSecs} 秒 · 连续 {overview.store.recoveryThreshold} 次自动恢复</div>
+                      <div className="fc-tile-title">内置 Mihomo 内核管理</div>
+                      <div className="fc-tile-sub">{overview.core.binarySource} · {overview.core.running ? "运行中" : "已停止"}</div>
+                    </div>
+                  </div>
+                  <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
+                </button>
+
+                <button className="fc-list-tile clickable" onClick={() => setActiveSheet("checkup")}>
+                  <div className="fc-tile-left">
+                    <div className="fc-tile-icon" style={{ color: "var(--m3-ok)" }}><IconShieldCheck size={20} stroke={1.8} /></div>
+                    <div>
+                      <div className="fc-tile-title">防泄露与 Claude 体检</div>
+                      <div className="fc-tile-sub">一键用隔离纯净浏览器复测 ip.net.coffee/claude，或演练熔断</div>
+                    </div>
+                  </div>
+                  <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
+                </button>
+
+                <button className="fc-list-tile clickable" onClick={() => setActiveSheet("firewall")}>
+                  <div className="fc-tile-left">
+                    <div className="fc-tile-icon"><IconLock size={20} stroke={1.8} /></div>
+                    <div>
+                      <div className="fc-tile-title">防火墙规则审计（仅自定义程序）</div>
+                      <div className="fc-tile-sub">当前共 {fwCount} 条 HopWay-NetCage-* 规则，支持核验与一键清空</div>
                     </div>
                   </div>
                   <IconChevronRight size={17} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
