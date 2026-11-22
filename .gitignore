@@ -3,8 +3,7 @@ app/dist/
 app/src-tauri/target/
 app/src-tauri/gen/
 app/.hopway-test/
-dist/*.zip
-dist/*.exe
+dist/
 archive/
 asset-work/
 backups/

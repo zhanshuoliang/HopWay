@@ -1,0 +1,1161 @@
+//! Independent Mihomo (Clash.Meta) core lifecycle, clean dual-listener config generator,
+//! local REST API controller, and official binary / MRS geodata downloader.
+//!
+//! Operates strictly inside HopWay's own `app_data_dir()` and never reads or modifies
+//! any Clash Verge configuration files.
+use crate::store::{HopWayConfig, node_protocol};
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Bytes, Method, Request};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde_yaml::{Mapping, Value};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::net::TcpStream;
+
+pub const GROUP_RELAY: &str = "HopWay-Relay";
+pub const GROUP_RELAY_SELECT: &str = "HopWay-Relay-Select";
+pub const GROUP_RELAY_AUTO: &str = "HopWay-Relay-Auto";
+pub const GROUP_STATIC: &str = "HopWay-Static";
+pub const GROUP_DAILY: &str = "HopWay-Daily";
+pub const EXIT_NODE_NAME: &str = "HopWay-Exit-Node";
+
+const CHINA_P2P_DIRECT_DOMAINS: &[&str] = &[
+    "oray.com",
+    "oray.net",
+    "oray.cn",
+    "orayimg.com",
+    "sunlogin.com",
+    "todesk.com",
+    "kuaige.cloud",
+    "kgiot.cc",
+];
+
+const CHINA_DIRECT_PROCESSES: &[&str] = &[
+    "SunloginClient.exe",
+    "SunloginService.exe",
+    "OrayRemoteService.exe",
+    "SunloginClient",
+    "SunloginService",
+    "ToDesk.exe",
+    "ToDesk_Service.exe",
+    "ToDesk",
+];
+
+/// Built-in AI Cage desktop processes pinned to `HopWay-Static` (with UDP blocked) inside Mihomo,
+/// providing zero-firewall kernel-level protection even if a child process ignores `HTTP_PROXY`
+/// or the user launches the client directly from the desktop.
+const AI_CAGE_PROCESSES: &[&str] = &[
+    "Antigravity.exe",
+    "language_server.exe",
+    "claude.exe",
+    "cowork-svc.exe",
+    "Codex.exe",
+    "codex.exe",
+    "Devin.exe",
+    "Antigravity",
+    "language_server",
+    "Claude",
+    "Codex",
+    "codex",
+    "Devin",
+];
+
+const MRS_FILES: &[(&str, &[&str])] = &[
+    (
+        "geosite-private.mrs",
+        &[
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs",
+        ],
+    ),
+    (
+        "geosite-cn.mrs",
+        &[
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs",
+        ],
+    ),
+    (
+        "geoip-cn.mrs",
+        &[
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs",
+        ],
+    ),
+];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreStatus {
+    pub running: bool,
+    pub binary_path: Option<String>,
+    pub binary_source: String,
+    pub geodata_ready: bool,
+    pub geodata_files: Vec<String>,
+    pub controller_port: u16,
+    pub daily_port: u16,
+    pub mihomo_cage_port: u16,
+    pub last_error: Option<String>,
+    pub config_ready: bool,
+}
+
+pub struct MihomoManager {
+    child: Mutex<Option<Child>>,
+    secret: Mutex<String>,
+    controller_port: Mutex<u16>,
+    last_error: Mutex<Option<String>>,
+    runtime_config_path: Mutex<Option<PathBuf>>,
+}
+
+impl Default for MihomoManager {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            secret: Mutex::new(uuid::Uuid::new_v4().simple().to_string()),
+            controller_port: Mutex::new(19097),
+            last_error: Mutex::new(None),
+            runtime_config_path: Mutex::new(None),
+        }
+    }
+}
+
+fn k(s: &str) -> Value { Value::String(s.to_owned()) }
+fn vs(s: &str) -> Value { Value::String(s.to_owned()) }
+
+fn hide_cmd(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn curl_binary() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let system = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+        Ok(Path::new(&system).join("System32").join("curl.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from("/usr/bin/curl"))
+    }
+}
+
+pub fn flush_windows_dns_cache() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("ipconfig");
+        cmd.arg("/flushdns")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_cmd(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/dscacheutil")
+            .arg("-flushcache")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/usr/bin/killall")
+            .args(["-HUP", "mDNSResponder"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn core_dir(app_data_dir: &Path) -> PathBuf { app_data_dir.join("core") }
+pub fn geodata_dir(app_data_dir: &Path) -> PathBuf { app_data_dir.join("geodata") }
+pub fn runtime_dir(app_data_dir: &Path) -> PathBuf { app_data_dir.join("runtime") }
+
+/// Discover a usable `mihomo` binary without touching any third-party config files.
+pub fn find_core_binary(app_data_dir: &Path, override_path: Option<&str>) -> Option<(PathBuf, String)> {
+    if let Some(ov) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(ov);
+        if p.is_file() {
+            return Some((p, "自定义内核".into()));
+        }
+    }
+    #[cfg(windows)]
+    let bin_name = "mihomo.exe";
+    #[cfg(not(windows))]
+    let bin_name = "mihomo";
+
+    let managed = core_dir(app_data_dir).join(bin_name);
+    if managed.is_file() {
+        return Some((managed, "HopWay 独立内置内核".into()));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for rel in [bin_name, &format!("core/{bin_name}")] {
+                let p = parent.join(rel);
+                if p.is_file() {
+                    return Some((p, "随程序附带内核".into()));
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(root) = env::var_os(env_key) {
+            let p = PathBuf::from(root).join("Clash Verge").join("verge-mihomo.exe");
+            if p.is_file() {
+                return Some((p, "复用本机 mihomo 二进制（独立运行）".into()));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for candidate in [
+        "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo",
+        "/opt/homebrew/bin/mihomo",
+        "/usr/local/bin/mihomo",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some((p, "复用本机 mihomo 二进制（独立运行）".into()));
+        }
+    }
+    None
+}
+
+pub fn geodata_status(app_data_dir: &Path) -> (bool, Vec<String>) {
+    let dir = geodata_dir(app_data_dir);
+    let mut present = Vec::new();
+    for (name, _) in MRS_FILES {
+        if dir.join(name).is_file() {
+            present.push((*name).to_owned());
+        }
+    }
+    (present.len() == MRS_FILES.len(), present)
+}
+
+/// Generate a complete, leak-hardened, dual-listener Mihomo configuration YAML.
+pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &str) -> Result<String, String> {
+    let relays = cfg.collect_relay_proxies();
+    let active_exit = cfg.resolve_active_exit();
+    let (mrs_ready, _) = geodata_status(app_data_dir);
+    let geo_dir = geodata_dir(app_data_dir);
+
+    let mut doc = Mapping::new();
+    doc.insert(k("allow-lan"), Value::Bool(false));
+    doc.insert(k("bind-address"), vs("127.0.0.1"));
+    doc.insert(k("mode"), vs("rule"));
+    doc.insert(k("log-level"), vs("warning"));
+    doc.insert(k("ipv6"), Value::Bool(false));
+    doc.insert(k("unified-delay"), Value::Bool(true));
+    doc.insert(k("tcp-concurrent"), Value::Bool(true));
+    doc.insert(k("keep-alive-idle"), Value::Number(15u64.into()));
+    doc.insert(k("keep-alive-interval"), Value::Number(15u64.into()));
+    doc.insert(k("find-process-mode"), vs("strict"));
+    doc.insert(k("external-controller"), vs(&format!("127.0.0.1:{}", cfg.controller_port)));
+    doc.insert(k("secret"), vs(secret));
+
+    // Persist selected proxies & Fake-IP mappings in runtime/cache.db across restarts so
+    // Codex / Antigravity / browsers never hit stale Fake-IP blackholes after core reload.
+    let mut profile = Mapping::new();
+    profile.insert(k("store-selected"), Value::Bool(true));
+    profile.insert(k("store-fake-ip"), Value::Bool(true));
+    doc.insert(k("profile"), Value::Mapping(profile));
+
+    // Dual isolated listeners:
+    // 1. Daily port (:7897) — China direct + overseas proxy (replaces Clash Verge)
+    // 2. Cage upstream port (:17891) — STRICT static exit only, udp: false
+    let mut daily_listener = Mapping::new();
+    daily_listener.insert(k("name"), vs("hopway-daily"));
+    daily_listener.insert(k("type"), vs("mixed"));
+    daily_listener.insert(k("port"), Value::Number(cfg.daily_port.into()));
+    daily_listener.insert(k("listen"), vs("127.0.0.1"));
+    daily_listener.insert(k("udp"), Value::Bool(true));
+
+    let mut cage_listener = Mapping::new();
+    cage_listener.insert(k("name"), vs("hopway-cage-upstream"));
+    cage_listener.insert(k("type"), vs("mixed"));
+    cage_listener.insert(k("port"), Value::Number(cfg.mihomo_cage_port.into()));
+    cage_listener.insert(k("listen"), vs("127.0.0.1"));
+    cage_listener.insert(k("udp"), Value::Bool(false));
+
+    doc.insert(
+        k("listeners"),
+        Value::Sequence(vec![Value::Mapping(daily_listener), Value::Mapping(cage_listener)]),
+    );
+
+    let tun_active = cfg.tun_enabled && crate::firewall::is_elevated();
+
+    // Leak-proof split DNS:
+    // - proxy-server-nameserver resolves relay airport hostnames fast in China
+    // - overseas & Net Cage domains resolve via encrypted remote DoH (respect-rules: true)
+    // - domestic CN domains resolve locally via 223.5.5.5 / 119.29.29.29 when MRS is present
+    let mut dns = Mapping::new();
+    dns.insert(k("enable"), Value::Bool(true));
+    dns.insert(k("ipv6"), Value::Bool(false));
+    dns.insert(k("respect-rules"), Value::Bool(true));
+    if tun_active {
+        dns.insert(k("enhanced-mode"), vs("fake-ip"));
+        dns.insert(k("fake-ip-range"), vs("198.18.0.1/16"));
+        let mut fake_ip_filter = vec![
+            vs("*.lan"),
+            vs("*.local"),
+            vs("localhost.ptlogin2.qq.com"),
+            vs("+.msftconnecttest.com"),
+            vs("+.msftncsi.com"),
+            vs("time.*.com"),
+            vs("ntp.*.com"),
+        ];
+        for d in CHINA_P2P_DIRECT_DOMAINS {
+            fake_ip_filter.push(vs(&format!("+.{d}")));
+        }
+        if mrs_ready {
+            fake_ip_filter.push(vs("rule-set:geosite-private"));
+            fake_ip_filter.push(vs("rule-set:geosite-cn"));
+        }
+        dns.insert(k("fake-ip-filter"), Value::Sequence(fake_ip_filter));
+    } else {
+        dns.insert(k("enhanced-mode"), vs("redir-host"));
+    }
+    dns.insert(k("default-nameserver"), Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]));
+    dns.insert(k("proxy-server-nameserver"), Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]));
+    dns.insert(
+        k("nameserver"),
+        Value::Sequence(vec![
+            vs("https://dns.google/dns-query"),
+            vs("https://cloudflare-dns.com/dns-query"),
+        ]),
+    );
+    let mut policy = Mapping::new();
+    let p2p_policy_key = CHINA_P2P_DIRECT_DOMAINS
+        .iter()
+        .map(|d| format!("+.{d}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    policy.insert(
+        k(&p2p_policy_key),
+        Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]),
+    );
+    if mrs_ready {
+        policy.insert(
+            k("rule-set:geosite-cn,geosite-private"),
+            Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]),
+        );
+    }
+    dns.insert(k("nameserver-policy"), Value::Mapping(policy));
+    doc.insert(k("dns"), Value::Mapping(dns));
+
+    // Optional Windows TUN virtual NIC mode (captures Antigravity, terminals, Git, Go/Rust apps)
+    // Connections through the Gatekeeper use the dedicated static upstream independently of TUN.
+    if tun_active {
+        let mut tun = Mapping::new();
+        tun.insert(k("enable"), Value::Bool(true));
+        tun.insert(k("stack"), vs("mixed"));
+        tun.insert(k("auto-route"), Value::Bool(true));
+        tun.insert(k("auto-detect-interface"), Value::Bool(true));
+        tun.insert(k("strict-route"), Value::Bool(true));
+        tun.insert(k("endpoint-independent-nat"), Value::Bool(true));
+        tun.insert(k("mtu"), Value::Number(1500u64.into()));
+        tun.insert(k("dns-hijack"), Value::Sequence(vec![vs("any:53"), vs("tcp://any:53")]));
+        doc.insert(k("tun"), Value::Mapping(tun));
+    }
+
+    // Rule providers (local MRS files for fast offline-safe China direct routing)
+    if mrs_ready {
+        let mut providers = Mapping::new();
+        for (id, file, behavior) in [
+            ("geosite-private", "geosite-private.mrs", "domain"),
+            ("geosite-cn", "geosite-cn.mrs", "domain"),
+            ("geoip-cn", "geoip-cn.mrs", "ipcidr"),
+        ] {
+            let mut p = Mapping::new();
+            p.insert(k("type"), vs("file"));
+            p.insert(k("format"), vs("mrs"));
+            p.insert(k("behavior"), vs(behavior));
+            p.insert(k("path"), vs(&geo_dir.join(file).to_string_lossy()));
+            providers.insert(k(id), Value::Mapping(p));
+        }
+        doc.insert(k("rule-providers"), Value::Mapping(providers));
+    }
+
+    // Build proxies list: all Hop-1 relays + Hop-2 exit chained via `dialer-proxy: HopWay-Relay`
+    let mut proxies_seq: Vec<Value> = Vec::new();
+    let mut relay_names: Vec<String> = Vec::new();
+    for (name, mut proxy, _) in relays {
+        if let Some(m) = proxy.as_mapping_mut() {
+            m.remove(k("dialer-proxy"));
+        }
+        relay_names.push(name);
+        proxies_seq.push(proxy);
+    }
+
+    // Place selected active_relay first so cold-start selects it immediately
+    if let Some(active) = &cfg.active_relay {
+        if let Some(pos) = relay_names.iter().position(|n| n == active) {
+            let item = relay_names.remove(pos);
+            relay_names.insert(0, item);
+        }
+    }
+
+    let has_exit = if let Some((_, mut exit_proxy, _)) = active_exit {
+        if let Some(m) = exit_proxy.as_mapping_mut() {
+            m.insert(k("name"), vs(EXIT_NODE_NAME));
+            if !relay_names.is_empty() {
+                m.insert(k("dialer-proxy"), vs(GROUP_RELAY));
+            } else {
+                m.remove(k("dialer-proxy"));
+            }
+            if matches!(node_protocol(&Value::Mapping(m.clone())).as_str(), "socks5" | "http") {
+                m.insert(k("udp"), Value::Bool(false));
+            }
+        }
+        proxies_seq.push(exit_proxy);
+        true
+    } else {
+        false
+    };
+    doc.insert(k("proxies"), Value::Sequence(proxies_seq));
+
+    // Build Proxy Groups
+    let mut groups: Vec<Value> = Vec::new();
+
+    if !relay_names.is_empty() {
+        // Manual select group (all relays, zero DIRECT, zero exit node)
+        let mut g_select = Mapping::new();
+        g_select.insert(k("name"), vs(GROUP_RELAY_SELECT));
+        g_select.insert(k("type"), vs("select"));
+        g_select.insert(k("proxies"), Value::Sequence(relay_names.iter().map(|n| vs(n)).collect()));
+        groups.push(Value::Mapping(g_select));
+
+        // Automatic fallback failover group (starred pool prioritized, active first)
+        let mut fallback_members: Vec<String> = if !cfg.fallback_pool.is_empty() {
+            cfg.fallback_pool.iter().filter(|n| relay_names.contains(n)).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        if fallback_members.is_empty() {
+            fallback_members = relay_names.clone();
+        }
+        if let Some(active) = &cfg.active_relay {
+            if relay_names.contains(active) {
+                fallback_members.retain(|n| n != active);
+                fallback_members.insert(0, active.clone());
+            }
+        }
+        let mut g_auto = Mapping::new();
+        g_auto.insert(k("name"), vs(GROUP_RELAY_AUTO));
+        g_auto.insert(k("type"), vs("fallback"));
+        g_auto.insert(k("url"), vs("https://www.gstatic.com/generate_204"));
+        g_auto.insert(k("interval"), Value::Number(30u64.into()));
+        g_auto.insert(k("timeout"), Value::Number(3000u64.into()));
+        g_auto.insert(k("proxies"), Value::Sequence(fallback_members.iter().map(|n| vs(n)).collect()));
+        groups.push(Value::Mapping(g_auto));
+
+        // Top-level Relay selector switching cleanly between manual & auto-failover
+        let relay_order = if cfg.fallback_enabled {
+            vec![vs(GROUP_RELAY_AUTO), vs(GROUP_RELAY_SELECT)]
+        } else {
+            vec![vs(GROUP_RELAY_SELECT), vs(GROUP_RELAY_AUTO)]
+        };
+        let mut g_relay = Mapping::new();
+        g_relay.insert(k("name"), vs(GROUP_RELAY));
+        g_relay.insert(k("type"), vs("select"));
+        g_relay.insert(k("proxies"), Value::Sequence(relay_order));
+        groups.push(Value::Mapping(g_relay));
+    }
+
+    // Strict Static Exit Group — NEVER contains DIRECT!
+    let mut g_static = Mapping::new();
+    g_static.insert(k("name"), vs(GROUP_STATIC));
+    g_static.insert(k("type"), vs("select"));
+    g_static.insert(
+        k("proxies"),
+        Value::Sequence(vec![vs(if has_exit { EXIT_NODE_NAME } else { "REJECT" })]),
+    );
+    groups.push(Value::Mapping(g_static));
+
+    // Daily Proxy Group (only used by daily :7897 port)
+    let mut daily_members = Vec::new();
+    if has_exit { daily_members.push(vs(GROUP_STATIC)); }
+    if !relay_names.is_empty() { daily_members.push(vs(GROUP_RELAY)); }
+    daily_members.push(vs("DIRECT"));
+    let mut g_daily = Mapping::new();
+    g_daily.insert(k("name"), vs(GROUP_DAILY));
+    g_daily.insert(k("type"), vs("select"));
+    g_daily.insert(k("proxies"), Value::Sequence(daily_members));
+    groups.push(Value::Mapping(g_daily));
+
+    doc.insert(k("proxy-groups"), Value::Sequence(groups));
+
+    // Rules: Net Cage rules ALWAYS sit at the very top so daily mode never affects Net Cage!
+    let mut rules: Vec<Value> = vec![
+        vs(&format!("AND,((IN-PORT,{}),(NETWORK,UDP)),REJECT", cfg.mihomo_cage_port)),
+        vs(&format!("IN-PORT,{},{}", cfg.mihomo_cage_port, GROUP_STATIC)),
+        // Always keep loopback & private LAN local BEFORE AI process pinning so language servers,
+        // MCP servers, and local OAuth callbacks never get sent to HopWay-Static.
+        vs("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
+        vs("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"),
+        vs("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"),
+        vs("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
+        vs("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
+    ];
+
+    // Zero-firewall AI Cage kernel safety net: pin all built-in AI client processes to HopWay-Static
+    // (rejecting UDP/QUIC/WebRTC) regardless of daily_mode (even if daily_mode == "direct").
+    for proc_name in AI_CAGE_PROCESSES {
+        rules.push(vs(&format!("AND,((PROCESS-NAME,{proc_name}),(NETWORK,UDP)),REJECT")));
+        rules.push(vs(&format!("PROCESS-NAME,{proc_name},{GROUP_STATIC}")));
+    }
+
+    // Helper: block overseas WebRTC STUN UDP probes & QUIC (UDP:443) under TUN mode so clients
+    // (Codex/Electron/Chromium) never leak real ISP UDP IP or stall on UDP-disabled static exits.
+    // Placed AFTER China DIRECT rules in `rule` mode so domestic P2P apps (Sunlogin/ToDesk/WeChat)
+    // keep native low-latency China UDP P2P while the static upstream rejects UDP.
+    let push_tun_udp_guards = |rules: &mut Vec<Value>| {
+        if tun_active {
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,3479)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19305)),REJECT"));
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19307)),REJECT"));
+        }
+    };
+
+    match cfg.daily_mode.as_str() {
+        "direct" => {
+            rules.push(vs("MATCH,DIRECT"));
+        }
+        "global" => {
+            push_tun_udp_guards(&mut rules);
+            rules.push(vs(&format!("MATCH,{}", if has_exit { GROUP_STATIC } else { GROUP_DAILY })));
+        }
+        _ => {
+            // Default: rule mode (China direct + LAN direct, overseas via HopWay-Daily)
+            for custom in &cfg.custom_daily_rules {
+                let line = custom.trim();
+                if !line.is_empty() && !line.starts_with('#') && !line.to_ascii_uppercase().starts_with("MATCH,") {
+                    rules.push(vs(line));
+                }
+            }
+            for proc_name in CHINA_DIRECT_PROCESSES {
+                rules.push(vs(&format!("PROCESS-NAME,{proc_name},DIRECT")));
+            }
+            for domain in CHINA_P2P_DIRECT_DOMAINS {
+                rules.push(vs(&format!("DOMAIN-SUFFIX,{domain},DIRECT")));
+            }
+            if mrs_ready {
+                rules.push(vs("RULE-SET,geosite-private,DIRECT"));
+                rules.push(vs("RULE-SET,geosite-cn,DIRECT"));
+                // Intentionally resolve domain -> IP against geoip-cn (via remote DoH, zero CN DNS leak)
+                // so custom China-hosted domains not in geosite-cn (e.g. *.cloud / company SaaS) go DIRECT!
+                rules.push(vs("RULE-SET,geoip-cn,DIRECT"));
+            } else {
+                // Graceful built-in fallback before MRS files finish auto-downloading
+                for suffix in [
+                    "cn", "lan", "local", "baidu.com", "qq.com", "weixin.qq.com", "taobao.com",
+                    "tmall.com", "jd.com", "alipay.com", "bilibili.com", "163.com", "zhihu.com",
+                    "douyin.com", "weibo.com", "meituan.com", "dingtalk.com", "feishu.cn",
+                    "huawei.com", "huaweicloud.com", "aliyun.com", "aliyuncs.com", "tencent.com",
+                    "qcloud.com", "bytedance.com", "xiaomi.com", "gitee.com",
+                ] {
+                    rules.push(vs(&format!("DOMAIN-SUFFIX,{suffix},DIRECT")));
+                }
+            }
+            push_tun_udp_guards(&mut rules);
+            rules.push(vs(&format!("MATCH,{GROUP_DAILY}")));
+        }
+    }
+    doc.insert(k("rules"), Value::Sequence(rules));
+
+    serde_yaml::to_string(&Value::Mapping(doc)).map_err(|_| "生成 Mihomo 配置失败".into())
+}
+
+/// Validate a YAML config using `mihomo -t` before deploying.
+/// Uses `app_data_dir` as Mihomo's `-d` home dir AND sets `SAFE_PATHS` so local `geodata/*.mrs`
+/// rule-providers always pass Mihomo v1.19+ strict path safety checks.
+pub fn validate_config(binary: &Path, app_data_dir: &Path, config_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["-t", "-d"])
+        .arg(app_data_dir)
+        .arg("-f")
+        .arg(config_path)
+        .env("SAFE_PATHS", geodata_dir(app_data_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_cmd(&mut cmd);
+    let output = cmd.output().map_err(|e| format!("无法执行内核校验：{e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+        let short: String = detail.chars().take(240).collect();
+        Err(format!("Mihomo 配置校验未通过：{short}"))
+    }
+}
+
+impl MihomoManager {
+    pub fn is_running(&self) -> bool {
+        let mut guard = self.child.lock().unwrap();
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    *guard = None;
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut guard = self.child.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn status(&self, cfg: &HopWayConfig, app_data_dir: &Path) -> CoreStatus {
+        let bin = find_core_binary(app_data_dir, cfg.core_binary_override.as_deref());
+        let (geodata_ready, geodata_files) = geodata_status(app_data_dir);
+        let config_ready = cfg.resolve_active_exit().is_some() || !cfg.collect_relay_proxies().is_empty();
+        CoreStatus {
+            running: self.is_running(),
+            binary_path: bin.as_ref().map(|(p, _)| p.to_string_lossy().into_owned()),
+            binary_source: bin.map(|(_, s)| s).unwrap_or_else(|| "未安装内核".into()),
+            geodata_ready,
+            geodata_files,
+            controller_port: cfg.controller_port,
+            daily_port: cfg.daily_port,
+            mihomo_cage_port: cfg.mihomo_cage_port,
+            last_error: self.last_error.lock().unwrap().clone(),
+            config_ready,
+        }
+    }
+
+    /// Generate, validate with `mihomo -t`, and start (or restart) the managed Mihomo core.
+    pub fn start_or_restart(&self, cfg: &HopWayConfig, app_data_dir: &Path) -> Result<CoreStatus, String> {
+        let (binary, _) = find_core_binary(app_data_dir, cfg.core_binary_override.as_deref())
+            .ok_or("尚未安装开源 Mihomo 内核，请点击「下载官方 Mihomo 内核」")?;
+
+        let rdir = runtime_dir(app_data_dir);
+        fs::create_dir_all(&rdir).map_err(|_| "无法创建运行时目录")?;
+
+        let secret = self.secret.lock().unwrap().clone();
+        let yaml = generate_config_yaml(cfg, app_data_dir, &secret)?;
+
+        let candidate_path = rdir.join("config.candidate.yaml");
+        let final_path = rdir.join("config.yaml");
+        fs::write(&candidate_path, yaml.as_bytes()).map_err(|_| "无法写入候选配置")?;
+
+        if let Err(err) = validate_config(&binary, app_data_dir, &candidate_path) {
+            *self.last_error.lock().unwrap() = Some(err.clone());
+            let _ = fs::remove_file(&candidate_path);
+            return Err(err);
+        }
+
+        fs::write(&final_path, yaml.as_bytes()).map_err(|_| "无法写入运行配置")?;
+        let _ = fs::remove_file(&candidate_path);
+
+        self.stop();
+
+        // Wait briefly for Windows to release previously bound local ports (prevents transient bind failures)
+        let ports_to_check = [cfg.daily_port, cfg.mihomo_cage_port, cfg.controller_port];
+        for _ in 0..20 {
+            let any_busy = ports_to_check
+                .iter()
+                .any(|p| std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], *p)), Duration::from_millis(40)).is_ok());
+            if !any_busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Explicitly detect external port conflict (most commonly Clash Verge still holding port 7897)
+        let daily_v4 = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.daily_port));
+        let daily_v6 = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], cfg.daily_port));
+        if std::net::TcpStream::connect_timeout(&daily_v4, Duration::from_millis(60)).is_ok()
+            || std::net::TcpStream::connect_timeout(&daily_v6, Duration::from_millis(60)).is_ok()
+        {
+            let msg = format!(
+                "日常代理端口 {} 已被其他程序（如 Clash Verge）占用，请先完全退出 Clash Verge 后重启内核",
+                cfg.daily_port
+            );
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let log_path = rdir.join("mihomo.log");
+        let spawn_once = || -> Result<Child, String> {
+            let log_file = fs::File::create(&log_path).ok();
+            let stderr_cfg = log_file
+                .as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map(Stdio::from)
+                .unwrap_or_else(Stdio::null);
+            let stdout_cfg = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+            let mut cmd = Command::new(&binary);
+            cmd.args(["-d"])
+                .arg(app_data_dir)
+                .arg("-f")
+                .arg(&final_path)
+                .env("SAFE_PATHS", geodata_dir(app_data_dir))
+                .stdin(Stdio::null())
+                .stdout(stdout_cfg)
+                .stderr(stderr_cfg);
+            hide_cmd(&mut cmd);
+            cmd.spawn().map_err(|e| format!("启动 Mihomo 内核失败：{e}"))
+        };
+
+        let mut started_ok = false;
+        for attempt in 0..2 {
+            let child = spawn_once()?;
+            *self.child.lock().unwrap() = Some(child);
+            *self.controller_port.lock().unwrap() = cfg.controller_port;
+            *self.runtime_config_path.lock().unwrap() = Some(final_path.clone());
+
+            // Poll up to 2.5s for controller port to become reachable while verifying child stays alive
+            let ctrl_addr = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.controller_port));
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(100));
+                if !self.is_running() {
+                    break;
+                }
+                if std::net::TcpStream::connect_timeout(&ctrl_addr, Duration::from_millis(60)).is_ok() {
+                    started_ok = true;
+                    break;
+                }
+            }
+            if started_ok || self.is_running() {
+                started_ok = true;
+                break;
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        if !started_ok {
+            let log_tail = fs::read_to_string(&log_path)
+                .ok()
+                .and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_owned))
+                .unwrap_or_default();
+            let msg = if log_tail.is_empty() {
+                "Mihomo 内核启动后异常退出（请检查 7897 端口是否被 Clash Verge 占用）".to_string()
+            } else {
+                let short: String = log_tail.chars().take(180).collect();
+                format!("Mihomo 启动失败：{short}")
+            };
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            return Err(msg);
+        }
+        *self.last_error.lock().unwrap() = None;
+        if cfg.tun_enabled && crate::firewall::is_elevated() {
+            flush_windows_dns_cache();
+        }
+
+        Ok(self.status(cfg, app_data_dir))
+    }
+
+    fn controller_info(&self) -> (u16, String) {
+        (*self.controller_port.lock().unwrap(), self.secret.lock().unwrap().clone())
+    }
+
+    async fn api_request(&self, method: Method, path: &str, body: Option<String>) -> Result<(u16, String), String> {
+        let (port, secret) = self.controller_info();
+        let addr = format!("127.0.0.1:{port}");
+        let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| "连接本地 Mihomo 控制接口超时")?
+            .map_err(|_| "无法连接本地 Mihomo 控制接口")?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|_| "控制接口握手失败")?;
+        tokio::spawn(async move { let _ = conn.await; });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", &addr)
+            .header("Authorization", format!("Bearer {secret}"));
+        let payload = if let Some(b) = body {
+            builder = builder.header("Content-Type", "application/json");
+            Bytes::from(b)
+        } else {
+            Bytes::new()
+        };
+        let req = builder.body(Full::new(payload)).map_err(|_| "构造控制请求失败")?;
+        let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+            .await
+            .map_err(|_| "控制接口响应超时")?
+            .map_err(|_| "控制接口请求失败")?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.map_err(|_| "读取响应失败")?.to_bytes();
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Hot-swap active relay node via Mihomo REST API without restarting the kernel.
+    pub async fn hot_swap_relay(&self, relay_name: &str, fallback_enabled: bool) -> Result<(), String> {
+        if !self.is_running() {
+            return Ok(());
+        }
+        let body = serde_json::json!({ "name": relay_name }).to_string();
+        let (status, _) = self.api_request(Method::PUT, &format!("/proxies/{GROUP_RELAY_SELECT}"), Some(body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("切换中转节点失败 (HTTP {status})"));
+        }
+        let target_group = if fallback_enabled { GROUP_RELAY_AUTO } else { GROUP_RELAY_SELECT };
+        let mode_body = serde_json::json!({ "name": target_group }).to_string();
+        let _ = self.api_request(Method::PUT, &format!("/proxies/{GROUP_RELAY}"), Some(mode_body)).await;
+        Ok(())
+    }
+
+    pub async fn set_fallback_mode(&self, enabled: bool) -> Result<(), String> {
+        if !self.is_running() {
+            return Ok(());
+        }
+        let target = if enabled { GROUP_RELAY_AUTO } else { GROUP_RELAY_SELECT };
+        let body = serde_json::json!({ "name": target }).to_string();
+        let (status, _) = self.api_request(Method::PUT, &format!("/proxies/{GROUP_RELAY}"), Some(body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("切换故障转移模式失败 (HTTP {status})"));
+        }
+        Ok(())
+    }
+
+    /// Test latency for a single relay node via Mihomo REST API.
+    pub async fn test_single_relay_delay(&self, name: &str) -> Option<u64> {
+        if !self.is_running() {
+            return None;
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let path = format!("/proxies/{encoded}/delay?timeout=3500&url=https://www.gstatic.com/generate_204");
+        match self.api_request(Method::GET, &path, None).await {
+            Ok((200, text)) => serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("delay").and_then(|d| d.as_u64())),
+            _ => None,
+        }
+    }
+
+    /// Test latencies for all relay nodes concurrently (up to 12 in flight), invoking `on_result`
+    /// immediately as each individual node completes so the UI displays delays progressively.
+    pub async fn test_relay_delays_streaming<F>(
+        self: &std::sync::Arc<Self>,
+        names: Vec<String>,
+        on_result: F,
+    ) -> HashMap<String, Option<u64>>
+    where
+        F: Fn(&str, Option<u64>) + Send + Sync,
+    {
+        let mut results = HashMap::new();
+        if !self.is_running() {
+            return results;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+        let mut set = tokio::task::JoinSet::new();
+        for name in names.into_iter().take(120) {
+            let sem_c = std::sync::Arc::clone(&sem);
+            let mgr = std::sync::Arc::clone(self);
+            set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                let delay = mgr.test_single_relay_delay(&name).await;
+                (name, delay)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((name, delay)) = joined {
+                on_result(&name, delay);
+                results.insert(name, delay);
+            }
+        }
+        results
+    }
+}
+
+/// Download official open-source Mihomo binary for the current OS/arch into `app_data_dir/core/`.
+pub fn download_official_mihomo(app_data_dir: &Path, proxy_port: Option<u16>) -> Result<PathBuf, String> {
+    let dest_dir = core_dir(app_data_dir);
+    fs::create_dir_all(&dest_dir).map_err(|_| "无法创建内核目录")?;
+    let curl = curl_binary()?;
+
+    // Fetch latest release metadata from MetaCubeX/mihomo
+    let mut api_args = vec![
+        "--silent", "--fail", "--location", "--max-time", "30",
+        "-H", "User-Agent: HopWay",
+        "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
+    ].into_iter().map(String::from).collect::<Vec<_>>();
+    if let Some(p) = proxy_port {
+        api_args.push("--proxy".into());
+        api_args.push(format!("http://127.0.0.1:{p}"));
+    }
+    let mut api_cmd = Command::new(&curl);
+    api_cmd.args(&api_args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    hide_cmd(&mut api_cmd);
+    let out = api_cmd.output().map_err(|_| "无法访问 GitHub 获取最新 Mihomo 版本")?;
+    if !out.status.success() {
+        return Err("获取 GitHub Mihomo 发布信息失败，请检查网络或代理".into());
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "解析 GitHub 版本信息失败")?;
+    let assets = meta.get("assets").and_then(|a| a.as_array()).ok_or("找不到发布文件列表")?;
+
+    #[cfg(windows)]
+    let asset_url = assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name")?.as_str()?;
+            let url = a.get("browser_download_url")?.as_str()?;
+            if name.starts_with("mihomo-windows-amd64-compatible") && name.ends_with(".zip") {
+                Some((0, url.to_owned()))
+            } else if name.starts_with("mihomo-windows-amd64-v") && name.ends_with(".zip") {
+                Some((1, url.to_owned()))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(prio, _)| *prio)
+        .map(|(_, u)| u)
+        .ok_or("未找到 Windows amd64 Mihomo 安装包")?;
+
+    #[cfg(target_os = "macos")]
+    let asset_url = {
+        let arch_prefix = if cfg!(target_arch = "aarch64") {
+            "mihomo-darwin-arm64-"
+        } else {
+            "mihomo-darwin-amd64-compatible-"
+        };
+        assets
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let url = a.get("browser_download_url")?.as_str()?;
+                if name.starts_with(arch_prefix) && name.ends_with(".gz") {
+                    Some((0, url.to_owned()))
+                } else if name.starts_with("mihomo-darwin-arm64") && cfg!(target_arch = "aarch64") && name.ends_with(".gz") {
+                    Some((1, url.to_owned()))
+                } else if name.starts_with("mihomo-darwin-amd64") && !cfg!(target_arch = "aarch64") && name.ends_with(".gz") {
+                    Some((1, url.to_owned()))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(prio, _)| *prio)
+            .map(|(_, u)| u)
+            .ok_or("未找到 macOS Mihomo 安装包")?
+    };
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let asset_url: String = return Err("当前平台暂不支持自动下载内核".into());
+
+    let tmp = tempfile::tempdir().map_err(|_| "无法创建临时下载目录")?;
+    let archive_name = if cfg!(windows) { "mihomo.zip" } else { "mihomo.gz" };
+    let archive_path = tmp.path().join(archive_name);
+    let mut dl_args = vec![
+        "--silent".into(), "--fail".into(), "--location".into(), "--max-time".into(), "120".into(),
+        "-o".into(), archive_path.to_string_lossy().into_owned(),
+        asset_url,
+    ];
+    if let Some(p) = proxy_port {
+        dl_args.push("--proxy".into());
+        dl_args.push(format!("http://127.0.0.1:{p}"));
+    }
+    let mut dl_cmd = Command::new(&curl);
+    dl_cmd.args(&dl_args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    hide_cmd(&mut dl_cmd);
+    let dl = dl_cmd.status().map_err(|_| "下载 Mihomo 失败")?;
+    if !dl.success() {
+        return Err("下载 Mihomo 压缩包失败，请重试".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let system = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+        let ps = Path::new(&system).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let extract_dir = tmp.path().join("extracted");
+        let extract_cmd = format!(
+            "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+            archive_path.to_string_lossy().replace('\'', "''"),
+            extract_dir.to_string_lossy().replace('\'', "''"),
+        );
+        let mut ex_cmd = Command::new(&ps);
+        ex_cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &extract_cmd])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        hide_cmd(&mut ex_cmd);
+        let ex = ex_cmd.status().map_err(|_| "解压 Mihomo 失败")?;
+        if !ex.success() {
+            return Err("解压 Mihomo 压缩包失败".into());
+        }
+        let exe_src = fs::read_dir(&extract_dir)
+            .map_err(|_| "读取解压目录失败")?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("exe")).unwrap_or(false))
+            .ok_or("压缩包中未找到 mihomo.exe")?;
+        let dest = dest_dir.join("mihomo.exe");
+        fs::copy(&exe_src, &dest).map_err(|_| "保存 mihomo.exe 失败")?;
+        Ok(dest)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = dest_dir.join("mihomo");
+        let gunzip_out = Command::new("/usr/bin/gunzip")
+            .args(["-c"])
+            .arg(&archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "解压 macOS Mihomo 失败")?;
+        if !gunzip_out.status.success() || gunzip_out.stdout.is_empty() {
+            return Err("解压 macOS Mihomo 压缩包失败".into());
+        }
+        fs::write(&dest, &gunzip_out.stdout).map_err(|_| "写入 mihomo 二进制失败")?;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        Ok(dest)
+    }
+}
+
+/// Download official MetaCubeX MRS geodata files (`private`, `cn`, `geoip-cn`) for fast China direct routing.
+pub fn download_mrs_geodata(app_data_dir: &Path, proxy_port: Option<u16>) -> Result<Vec<String>, String> {
+    let dir = geodata_dir(app_data_dir);
+    fs::create_dir_all(&dir).map_err(|_| "无法创建规则集目录")?;
+    let curl = curl_binary()?;
+    let mut downloaded = Vec::new();
+    for (filename, urls) in MRS_FILES {
+        let tmp_file = dir.join(format!("{filename}.tmp"));
+        let final_file = dir.join(filename);
+        let mut ok = false;
+        for url in *urls {
+            let mut args = vec![
+                "--silent".into(), "--fail".into(), "--location".into(), "--max-time".into(), "45".into(),
+                "-o".into(), tmp_file.to_string_lossy().into_owned(),
+                (*url).to_owned(),
+            ];
+            if let Some(p) = proxy_port {
+                args.push("--proxy".into());
+                args.push(format!("http://127.0.0.1:{p}"));
+            }
+            let mut dl_cmd = Command::new(&curl);
+            dl_cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            hide_cmd(&mut dl_cmd);
+            let status = dl_cmd.status();
+            let valid_size = fs::metadata(&tmp_file).map(|m| m.len() > 256).unwrap_or(false);
+            if status.map(|s| s.success()).unwrap_or(false) && valid_size {
+                ok = true;
+                break;
+            }
+            let _ = fs::remove_file(&tmp_file);
+        }
+        if !ok {
+            return Err(format!("下载规则集 {filename} 失败，请检查网络"));
+        }
+        let _ = fs::remove_file(&final_file);
+        fs::rename(&tmp_file, &final_file).map_err(|_| format!("保存规则集 {filename} 失败"))?;
+        downloaded.push((*filename).to_owned());
+    }
+    Ok(downloaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CustomProxyInput, parse_subscription};
+
+    #[test]
+    fn generates_dual_listener_strict_cage_config_with_no_direct_in_static_group() {
+        let mut cfg = HopWayConfig::default();
+        let nodes = parse_subscription(b"proxies:\n  - {name: 'HK-01', type: vless, server: hk.example, port: 443, uuid: u1}\n  - {name: 'JP-01', type: trojan, server: jp.example, port: 443, password: p1}\n").unwrap();
+        cfg.upsert_subscription("relay", None, "良心云".into(), "https://sub.example".into(), nodes).unwrap();
+        cfg.upsert_custom_proxy(&CustomProxyInput {
+            id: None, hop: "exit".into(), name: "LinkStatic".into(),
+            raw_config: "203.0.113.10:10808:user:pass".into(),
+            protocol: String::new(), server: String::new(), port: None, username: String::new(), password: String::new(),
+        }).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(doc.get("ipv6"), Some(&Value::Bool(false)));
+        let rules = doc.get("rules").unwrap().as_sequence().unwrap();
+        assert_eq!(rules[0].as_str(), Some("AND,((IN-PORT,17891),(NETWORK,UDP)),REJECT"));
+        assert_eq!(rules[1].as_str(), Some("IN-PORT,17891,HopWay-Static"));
+
+        let static_group = doc.get("proxy-groups").unwrap().as_sequence().unwrap()
+            .iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_STATIC)).unwrap();
+        let members: Vec<&str> = static_group.get("proxies").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        assert_eq!(members, vec![EXIT_NODE_NAME]);
+        assert!(!members.contains(&"DIRECT"));
+    }
+
+    #[test]
+    fn routes_sunlogin_and_mrs_china_direct_with_cn_dns_while_keeping_net_cage_first() {
+        let cfg = HopWayConfig::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let gdir = geodata_dir(tmp.path());
+        fs::create_dir_all(&gdir).unwrap();
+        for (file, _) in MRS_FILES {
+            fs::write(gdir.join(file), b"dummy-mrs-bytes").unwrap();
+        }
+        let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+
+        let rules: Vec<&str> = doc.get("rules").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        assert_eq!(rules[0], "AND,((IN-PORT,17891),(NETWORK,UDP)),REJECT");
+        assert_eq!(rules[1], "IN-PORT,17891,HopWay-Static");
+        assert!(rules.contains(&"PROCESS-NAME,SunloginClient.exe,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,oray.com,DIRECT"));
+        assert!(rules.contains(&"RULE-SET,geosite-cn,DIRECT"));
+        assert!(rules.contains(&"RULE-SET,geoip-cn,DIRECT"));
+        let geoip_pos = rules.iter().position(|r| *r == "RULE-SET,geoip-cn,DIRECT").unwrap();
+        let match_pos = rules.iter().position(|r| *r == "MATCH,HopWay-Daily").unwrap();
+        assert!(geoip_pos < match_pos);
+        if let Some(quic_pos) = rules.iter().position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") {
+            assert!(quic_pos > geoip_pos && quic_pos < match_pos);
+        }
+
+        let policy = doc.get("dns").unwrap().get("nameserver-policy").unwrap().as_mapping().unwrap();
+        assert!(policy.keys().any(|k| k.as_str().unwrap_or("").contains("+.oray.com")));
+        assert!(policy.contains_key(Value::String("rule-set:geosite-cn,geosite-private".into())));
+    }
+
+    #[test]
+    fn pins_ai_cage_processes_to_static_exit_after_loopback_even_in_direct_daily_mode() {
+        let mut cfg = HopWayConfig::default();
+        cfg.daily_mode = "direct".into();
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+
+        let rules: Vec<&str> = doc.get("rules").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        let loop_pos = rules.iter().position(|r| *r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve").unwrap();
+        let ag_udp_pos = rules.iter().position(|r| *r == "AND,((PROCESS-NAME,Antigravity.exe),(NETWORK,UDP)),REJECT").unwrap();
+        let ag_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Antigravity.exe,HopWay-Static").unwrap();
+        let devin_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Devin.exe,HopWay-Static").unwrap();
+        let claude_pos = rules.iter().position(|r| *r == "PROCESS-NAME,claude.exe,HopWay-Static").unwrap();
+        let codex_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Codex.exe,HopWay-Static").unwrap();
+        let direct_pos = rules.iter().position(|r| *r == "MATCH,DIRECT").unwrap();
+
+        assert!(loop_pos < ag_udp_pos && ag_udp_pos < ag_pos);
+        assert!(ag_pos < direct_pos && devin_pos < direct_pos && claude_pos < direct_pos && codex_pos < direct_pos);
+    }
+}

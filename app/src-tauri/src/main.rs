@@ -1,586 +1,1556 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod configure;
+mod firewall;
+mod gatekeeper;
+mod launcher;
+mod logger;
+mod migrate;
+mod mihomo_core;
 mod node_uri;
-mod relay_status;
-mod verge_activate;
-mod workspace;
+mod store;
+mod sysproxy;
 
 use serde::Serialize;
-use serde_yaml::Value;
-use std::{collections::HashSet, env, fs, net::IpAddr, path::PathBuf, process::Command, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
-use tauri::{Emitter, Manager, State, menu::{Menu, MenuItem}, tray::TrayIconBuilder};
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Emitter, Manager, State,
+};
 
-#[derive(Clone, Serialize, Default)]
+struct RuntimeState {
+    config: Mutex<store::HopWayConfig>,
+    mihomo: Arc<mihomo_core::MihomoManager>,
+    gatekeeper: Arc<gatekeeper::Gatekeeper>,
+    logger: Arc<logger::PersistentLogger>,
+    sysproxy: sysproxy::SystemProxyGuard,
+    launched_cage_apps: Mutex<Vec<launcher::TrackedCagedProcess>>,
+    exit_cleaned: AtomicBool,
+}
+
+struct TrayHandles(Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>);
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot {
-    choice: String,
-    client: String,
-    config_found: bool,
-    proxy_port: Option<u16>,
-    system_proxy_enabled: bool,
-    system_proxy_matches: bool,
-    route_target: Option<String>,
-    static_node: Option<String>,
-    chain_attached: bool,
-    relay: Option<String>,
-    relay_kind: Option<String>,
-    relay_region: Option<String>,
-    relay_region_source: Option<String>,
-    relays: Vec<RelayInfo>,
-    ip: Option<String>,
-    probe_state: String,
-    egress_match: Option<bool>,
-    // Kept in Rust only; the UI receives the comparison, not the server address.
-    #[serde(skip_serializing)]
-    expected_ip: Option<IpAddr>,
-    updated_at: Option<u64>,
+struct WidgetDockInfo {
+    dock: String, // "float" | "top" | "right" | "left"
+    expanded: bool,
+}
+
+struct WidgetDockInner {
+    dock: String,
+    expanded: bool,
+    move_seq: u64,
+    ignore_move_until: std::time::Instant,
+}
+
+struct WidgetDockState(Mutex<WidgetDockInner>);
+
+impl Default for WidgetDockState {
+    fn default() -> Self {
+        Self(Mutex::new(WidgetDockInner {
+            dock: "float".into(),
+            expanded: false,
+            move_seq: 0,
+            ignore_move_until: std::time::Instant::now(),
+        }))
+    }
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RelayInfo {
-    name: String,
-    kind: String,
-    region: Option<String>,
-    region_source: Option<String>,
-    protocol: Option<String>,
-    #[serde(skip_serializing)]
-    raw_name: String,
+struct AppOverview {
+    store: store::StoreView,
+    core: mihomo_core::CoreStatus,
+    gate: gatekeeper::GatekeeperSnapshot,
+    system_proxy: sysproxy::SystemProxyStatus,
+    detected: launcher::DetectedPaths,
+    launched_cage_app_ids: Vec<String>,
+    verge_import_available: bool,
+    is_elevated: bool,
 }
 
-struct Inner { snapshot: Snapshot, generation: u64 }
-struct AppState(Mutex<Inner>);
-struct TrayItems(Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>);
-struct PlanSlot { generation: u64, plan: Option<configure::Prepared> }
-struct PlanState(Mutex<PlanSlot>);
-struct WorkspaceState(Mutex<()>);
-
-fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    value.as_mapping()?.get(Value::String(key.to_owned()))
-}
-fn text(value: Option<&Value>) -> Option<String> {
-    value?.as_str().map(str::to_owned).filter(|s| !s.trim().is_empty())
-}
-fn seq(value: Option<&Value>) -> &[Value] {
-    value.and_then(Value::as_sequence).map(Vec::as_slice).unwrap_or(&[])
-}
-
-// Only inspect the user's existing Internet Settings. HopWay never modifies them.
-fn system_proxy() -> (bool, Option<u16>) {
-    let root = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(key) = root.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings") else { return (false, None) };
-    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
-    let server: String = key.get_value("ProxyServer").unwrap_or_default();
-    let mut port = None;
-    for part in server.split(';') {
-        let endpoint = part.rsplit('=').next().unwrap_or("").trim().trim_start_matches("http://").trim_start_matches("https://");
-        if let Some((host, number)) = endpoint.rsplit_once(':') {
-            if matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]") {
-                port = number.parse::<u16>().ok();
-                if port.is_some() { break; }
-            }
-        }
-    }
-    (enabled != 0, port)
-}
-
-fn config_path() -> PathBuf {
-    let mut p = PathBuf::from(env::var_os("APPDATA").unwrap_or_default());
-    p.push("io.github.clash-verge-rev.clash-verge-rev");
-    p.push("clash-verge.yaml");
-    p
-}
-
-// A flag denotes the node's own label, not a geolocation of the final egress IP.
-fn region_from_node_name(name: &str) -> Option<String> {
+pub(crate) fn region_from_node_name(name: &str) -> Option<String> {
     let chars: Vec<char> = name.chars().collect();
     let mut flags = HashSet::new();
     for pair in chars.windows(2) {
         let a = pair[0] as u32;
         let b = pair[1] as u32;
         if (0x1f1e6..=0x1f1ff).contains(&a) && (0x1f1e6..=0x1f1ff).contains(&b) {
-            flags.insert(format!("{}{}", (b'a' + (a - 0x1f1e6) as u8) as char, (b'a' + (b - 0x1f1e6) as u8) as char));
+            flags.insert(format!(
+                "{}{}",
+                (b'a' + (a - 0x1f1e6) as u8) as char,
+                (b'a' + (b - 0x1f1e6) as u8) as char
+            ));
         }
     }
-    if flags.len() == 1 { return flags.into_iter().next(); }
-    if !flags.is_empty() { return None; }
+    if flags.len() == 1 {
+        return flags.into_iter().next();
+    }
+    if !flags.is_empty() {
+        return None;
+    }
     let lower = name.to_lowercase();
-    let tokens: HashSet<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    let tokens: HashSet<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
     let hints: &[(&str, &[&str], &[&str])] = &[
         ("hk", &["香港", "hong kong"], &["hk", "hkg"]),
-        ("jp", &["日本", "东京", "東京", "osaka", "tokyo"], &["jp", "jpn"]),
+        ("jp", &["日本", "东京", "東京", "大阪", "osaka", "tokyo"], &["jp", "jpn"]),
         ("sg", &["新加坡", "singapore"], &["sg", "sgp"]),
         ("tw", &["台湾", "台灣", "taiwan"], &["tw", "twn"]),
-        ("us", &["美国", "美國", "united states"], &["us", "usa"]),
-        ("gb", &["英国", "英國", "united kingdom"], &["uk", "gb"]),
-        ("kr", &["韩国", "韓國", "south korea"], &["kr", "kor"]),
+        ("us", &["美国", "美國", "洛杉矶", "圣何塞", "united states"], &["us", "usa"]),
+        ("gb", &["英国", "英國", "伦敦", "united kingdom"], &["uk", "gb"]),
+        ("kr", &["韩国", "韓國", "首尔", "south korea"], &["kr", "kor"]),
         ("de", &["德国", "德國", "germany"], &["de", "deu"]),
         ("fr", &["法国", "法國", "france"], &["fr", "fra"]),
         ("ca", &["加拿大", "canada"], &["ca", "can"]),
         ("au", &["澳大利亚", "澳洲", "australia"], &["au", "aus"]),
         ("nl", &["荷兰", "荷蘭", "netherlands"], &["nl", "nld"]),
     ];
-    let matches: Vec<&str> = hints.iter().filter_map(|(code, words, codes)| {
-        (words.iter().any(|word| lower.contains(word)) || codes.iter().any(|token| tokens.contains(token))).then_some(*code)
-    }).collect();
+    let matches: Vec<&str> = hints
+        .iter()
+        .filter_map(|(code, words, codes)| {
+            (words.iter().any(|w| lower.contains(w)) || codes.iter().any(|t| tokens.contains(t)))
+                .then_some(*code)
+        })
+        .collect();
     if matches.len() == 1 { Some(matches[0].to_owned()) } else { None }
 }
 
-fn parse_config(choice: &str, client: &str, raw: &str, sys: (bool, Option<u16>)) -> Snapshot {
-    let mut result = Snapshot { choice: choice.into(), client: client.into(), system_proxy_enabled: sys.0, probe_state: "idle".into(), ..Default::default() };
-    let Ok(doc) = serde_yaml::from_str::<Value>(raw) else { return result };
-    result.config_found = true;
-    result.proxy_port = field(&doc, "mixed-port").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
-    result.system_proxy_matches = sys.0 && sys.1.is_some() && sys.1 == result.proxy_port;
-    result.route_target = seq(field(&doc, "rules")).iter().filter_map(Value::as_str).find_map(|rule| {
-        let mut parts = rule.split(',').map(str::trim);
-        match parts.next() { Some("MATCH") | Some("FINAL") => parts.next().filter(|v| !v.is_empty()).map(str::to_owned), _ => None }
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|_| "无法定位 HopWay 数据目录".into())
+}
+
+fn config_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("hopway-v2.dat"))
+}
+
+fn sync_watchdog(state: &RuntimeState, cfg: &store::HopWayConfig) {
+    let pinned_ip = cfg
+        .effective_pinned_ip()
+        .and_then(|s| s.parse::<IpAddr>().ok());
+    state.gatekeeper.update_params(gatekeeper::WatchdogParams {
+        cage_port: cfg.cage_port,
+        upstream_port: cfg.mihomo_cage_port,
+        pinned_ip,
+        probe_interval_secs: cfg.probe_interval_secs,
+        recovery_threshold: cfg.recovery_threshold,
+        core_running: state.mihomo.is_running(),
+        has_exit: cfg.resolve_active_exit().is_some(),
     });
-
-    let groups = seq(field(&doc, "proxy-groups"));
-    let proxies = seq(field(&doc, "proxies"));
-    let group = groups.iter().find(|g| text(field(g, "name")) == result.route_target);
-    let is_chained = |p: &&Value| field(p, "dialer-proxy").is_some();
-    let selected_candidate = group.and_then(|g| seq(field(g, "proxies")).iter().filter_map(Value::as_str).find_map(|name| {
-        proxies.iter().filter(is_chained).find(|p| field(p, "name").and_then(Value::as_str) == Some(name))
-    })).or_else(|| result.route_target.as_deref().and_then(|target| proxies.iter().filter(is_chained).find(|p| field(p, "name").and_then(Value::as_str) == Some(target))));
-    // Fall back to the chain tail among HopWay-managed nodes when neither the
-    // default rule nor a group reveals it.
-    let managed_tail = || proxies.iter().filter(is_chained)
-        .filter(|p| field(p, "name").and_then(Value::as_str).map(|n| n.starts_with("__hopway_")).unwrap_or(false))
-        .find(|p| { let name = field(p, "name").and_then(Value::as_str); !proxies.iter().any(|q| field(q, "dialer-proxy").and_then(Value::as_str) == name) });
-    let static_proxy = selected_candidate.or_else(managed_tail);
-    if let Some(proxy) = static_proxy {
-        let in_static_group = group.map(|g| seq(field(g, "proxies")).iter().any(|item|
-            item.as_str() == field(proxy, "name").and_then(Value::as_str))).unwrap_or(false);
-        let is_leaf_proxy = field(proxy, "type").and_then(Value::as_str).map(|kind| !kind.is_empty()).unwrap_or(false);
-        result.chain_attached = is_leaf_proxy && (in_static_group || result.route_target.as_deref() == field(proxy, "name").and_then(Value::as_str));
-        if matches!(result.route_target.as_deref(), Some(configure::STATIC_GROUP) | Some(configure::LEGACY_GROUP)) && in_static_group && is_leaf_proxy {
-            result.expected_ip = field(proxy, "server").and_then(Value::as_str).and_then(|server| server.parse().ok());
-        }
-        let display_name = |name: &str| {
-            if name.starts_with("__hopway_") { name.split_once("::").map(|(_, label)| label).unwrap_or(name).to_owned() }
-            else { name.to_owned() }
-        };
-        result.static_node = text(field(proxy, "name")).map(|name| display_name(&name));
-        let mut current = text(field(proxy, "dialer-proxy"));
-        let mut seen = HashSet::new();
-        let mut relays = Vec::new();
-        while let Some(name) = current {
-            if !seen.insert(name.clone()) || seen.len() > 8 { relays.clear(); break; }
-            let display = display_name(&name);
-            let proxy = proxies.iter().find(|p| field(p, "name").and_then(Value::as_str) == Some(name.as_str()));
-            let is_group = groups.iter().any(|g| field(g, "name").and_then(Value::as_str) == Some(name.as_str()));
-            let kind = if is_group { "策略组" } else if proxy.is_some() { "节点" } else { "未知" }.to_owned();
-            let region = if proxy.is_some() { region_from_node_name(&display) } else { None };
-            let region_source = region.as_ref().map(|_| "configured".to_owned());
-            let protocol = proxy.and_then(|p| text(field(p, "type"))).filter(|kind| kind.chars().count() <= 32 && !kind.chars().any(char::is_control));
-            relays.push(RelayInfo { name: display, kind, region, region_source, protocol, raw_name: name.clone() });
-            current = proxy.and_then(|p| text(field(p, "dialer-proxy")));
-        }
-        relays.reverse();
-        result.relay = relays.first().map(|relay| relay.name.clone());
-        result.relay_kind = relays.first().map(|relay| relay.kind.clone());
-        result.relay_region = relays.first().and_then(|r| r.region.clone());
-        result.relay_region_source = relays.first().and_then(|r| r.region_source.clone());
-        result.relays = relays;
-    }
-    // If the default rule points to a group without a recognized static
-    // candidate, the group itself can still be resolved by the local API.
-    if !result.chain_attached {
-        if let Some(group_name) = group.and_then(|g| text(field(g, "name"))) {
-            result.relay = Some(group_name.clone());
-            result.relay_kind = Some("策略组".into());
-            result.relay_region = None;
-            result.relay_region_source = None;
-            result.relays = vec![RelayInfo { name: group_name.clone(), kind: "策略组".into(), region: None, region_source: None, protocol: None, raw_name: group_name }];
-        }
-    }
-    result
 }
 
-fn load_config() -> Snapshot {
-    let sys = system_proxy();
-    match fs::read_to_string(config_path()) {
-        Ok(raw) => parse_config("verge", "verge", &raw, sys),
-        Err(_) => Snapshot { choice: "verge".into(), client: "verge".into(), system_proxy_enabled: sys.0, probe_state: "idle".into(), ..Default::default() },
-    }
-}
-
-fn update_tray(app: &tauri::AppHandle, snapshot: &Snapshot) {
-    let Some(tray) = app.try_state::<TrayItems>() else { return };
-    if let Ok(guard) = tray.0.lock() {
-        if let Some((route, ip)) = guard.as_ref() {
-            let _ = route.set_text(format!("链路：{} → {}", snapshot.relay.as_deref().unwrap_or("未知中继"), snapshot.static_node.as_deref().unwrap_or("未知出口")));
-            let _ = ip.set_text(format!("出口 IP：{}", snapshot.ip.as_deref().unwrap_or("尚未探测")));
+fn update_tray(app: &tauri::AppHandle, cfg: &store::HopWayConfig, gate: &gatekeeper::GatekeeperSnapshot) {
+    let Some(handles) = app.try_state::<TrayHandles>() else { return };
+    if let Ok(guard) = handles.0.lock() {
+        if let Some((status_item, route_item)) = guard.as_ref() {
+            let state_label = match gate.state.as_str() {
+                "open" => "Net Cage：已锁定放行",
+                "tripped" => "Net Cage：已熔断拦截",
+                "recovering" => "Net Cage：自动恢复复检中",
+                "verifying" => "Net Cage：正在校验出口",
+                "unconfigured" => "Net Cage：待配置静态出口",
+                _ => "Net Cage：内核未启动",
+            };
+            let relay = cfg.active_relay.as_deref().unwrap_or("未选中转");
+            let ip = gate
+                .pinned_ip
+                .as_deref()
+                .or(gate.observed_ip.as_deref())
+                .unwrap_or("未锁定");
+            let _ = status_item.set_text(state_label);
+            let _ = route_item.set_text(format!("链路：{relay} → {ip}"));
         }
     };
 }
 
-fn broadcast(app: &tauri::AppHandle, snapshot: &Snapshot) {
-    update_tray(app, snapshot);
-    let _ = app.emit("hopway:snapshot", snapshot);
+fn launched_ids(state: &RuntimeState) -> Vec<String> {
+    let mut tracked = state.launched_cage_apps.lock().unwrap();
+    tracked.retain_mut(launcher::TrackedCagedProcess::is_running);
+    let mut ids: Vec<String> = tracked.iter().map(|p| p.app_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
-#[tauri::command]
-fn get_snapshot(app: tauri::AppHandle, state: State<'_, AppState>) -> Snapshot {
-    let mut inner = state.0.lock().unwrap();
-    let mut fresh = load_config();
-    if fresh.client == inner.snapshot.client && fresh.proxy_port == inner.snapshot.proxy_port
-        && fresh.expected_ip == inner.snapshot.expected_ip && fresh.relay == inner.snapshot.relay
-        && fresh.chain_attached == inner.snapshot.chain_attached
-        && fresh.relays.iter().map(|r| (&r.name, &r.kind)).eq(inner.snapshot.relays.iter().map(|r| (&r.name, &r.kind)))
-        && fresh.static_node == inner.snapshot.static_node && fresh.route_target == inner.snapshot.route_target {
-        fresh.ip = inner.snapshot.ip.clone();
-        fresh.probe_state = inner.snapshot.probe_state.clone();
-        fresh.egress_match = inner.snapshot.egress_match;
-        fresh.updated_at = inner.snapshot.updated_at;
-    } else { inner.generation += 1; }
-    inner.snapshot = fresh.clone();
-    drop(inner);
-    update_tray(&app, &fresh);
-    fresh
-}
-
-#[tauri::command]
-async fn get_relay_selections(app: tauri::AppHandle) -> Option<relay_status::RelayView> {
-    let result = relay_status::read_current().await;
-    let _ = app.emit("hopway:relay-selection", result.clone());
-    result
-}
-
-fn get_ip(port: u16) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let curl = PathBuf::from(env::var_os("SystemRoot").unwrap_or_default()).join("System32").join("curl.exe");
-    let out = Command::new(curl)
-        .args(["--silent", "--fail", "--noproxy", "", "--connect-timeout", "4", "--max-time", "12", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.ipify.org"])
-        .creation_flags(0x08000000)
-        .output().ok()?;
-    if !out.status.success() { return None; }
-    let value = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    value.parse::<IpAddr>().ok().map(|ip| ip.to_string())
-}
-
-#[tauri::command]
-async fn probe_egress(app: tauri::AppHandle) -> Result<Snapshot, String> {
-    if !app.get_webview_window("widget").and_then(|w| w.is_visible().ok()).unwrap_or(false) { return Err("桌面卡片已隐藏，探测已暂停".into()); }
-    let (port, generation, checking) = {
-        let state = app.state::<AppState>();
-        let mut inner = state.0.lock().unwrap();
-        let port = inner.snapshot.proxy_port.ok_or("未找到客户端的本地代理端口")?;
-        if inner.snapshot.probe_state == "checking" { return Ok(inner.snapshot.clone()); }
-        inner.snapshot.probe_state = "checking".into();
-        (port, inner.generation, inner.snapshot.clone())
+fn cleanup_on_exit(state: &RuntimeState) {
+    if state.exit_cleaned.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut tracked = {
+        let mut g = state.launched_cage_apps.lock().unwrap();
+        std::mem::take(&mut *g)
     };
-    broadcast(&app, &checking);
-    let ip = tauri::async_runtime::spawn_blocking(move || get_ip(port)).await.map_err(|_| "出口探测失败")?;
-    let result = {
-        let state = app.state::<AppState>();
-        let mut inner = state.0.lock().unwrap();
-        if inner.generation != generation { return Ok(inner.snapshot.clone()); }
-        inner.snapshot.ip = ip;
-        inner.snapshot.probe_state = if inner.snapshot.ip.is_some() { "ok" } else { "failed" }.into();
-        inner.snapshot.egress_match = inner.snapshot.expected_ip.and_then(|expected|
-            inner.snapshot.ip.as_deref().and_then(|value| value.parse::<IpAddr>().ok()).map(|actual| actual == expected));
-        inner.snapshot.updated_at = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
-        inner.snapshot.clone()
-    };
-    broadcast(&app, &result);
-    Ok(result)
+    if !tracked.is_empty() {
+        let names: Vec<String> = tracked.iter().map(|t| t.app_name.clone()).collect();
+        let closed = launcher::terminate_caged_processes(&mut tracked);
+        state.logger.append(
+            "info",
+            Some("cage"),
+            format!("HopWay 退出：已同步关闭 {closed} 个由 AI Cage 启动的应用（{}）", names.join("、")),
+        );
+    }
+    state.mihomo.stop();
+    state.sysproxy.restore_on_exit();
+    state.logger.append("info", Some("system"), "HopWay 已退出，已停止内置 Mihomo 并恢复日常系统代理");
+}
+
+fn build_overview(app: &tauri::AppHandle, state: &RuntimeState) -> Result<AppOverview, String> {
+    let dir = app_data_dir(app)?;
+    let cfg = state.config.lock().unwrap().clone();
+    let core = state.mihomo.status(&cfg, &dir);
+    let gate = state.gatekeeper.snapshot();
+    let system_proxy = sysproxy::read_status(cfg.daily_port);
+    let detected = launcher::detect_environment();
+    update_tray(app, &cfg, &gate);
+    Ok(AppOverview {
+        store: cfg.to_view(),
+        core,
+        gate,
+        system_proxy,
+        detected,
+        launched_cage_app_ids: launched_ids(state),
+        verge_import_available: migrate::has_verge_config(),
+        is_elevated: firewall::is_elevated(),
+    })
+}
+
+fn emit_overview(app: &tauri::AppHandle, state: &RuntimeState) {
+    if let Ok(ov) = build_overview(app, state) {
+        let _ = app.emit("hopway:overview", ov);
+    }
+}
+
+// ---------------- Tauri Commands ----------------
+
+#[tauri::command]
+async fn get_overview(app: tauri::AppHandle) -> Result<AppOverview, String> {
+    tauri::async_runtime::spawn_blocking(move || build_overview(&app, &app.state::<RuntimeState>()))
+        .await
+        .map_err(|_| "读取系统状态失败")?
 }
 
 #[tauri::command]
-fn show_main(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); } }
+async fn list_firewall_rules() -> Result<Vec<firewall::FirewallRuleInfo>, String> {
+    tauri::async_runtime::spawn_blocking(firewall::list_rules)
+        .await
+        .map_err(|_| "读取防火墙规则失败")?
+}
+
 #[tauri::command]
-fn show_widget(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("widget") { let _ = w.show(); let _ = w.set_focus(); let _ = w.emit("hopway:widget-shown", ()); } }
-#[tauri::command]
-fn hide_widget(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("widget") { let _ = w.hide(); } }
-#[tauri::command]
-fn hide_main(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
-#[tauri::command]
-fn minimize_main(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.minimize(); } }
-#[tauri::command]
-fn set_widget_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
-    let window = app.get_webview_window("widget").ok_or("未找到桌面组件")?;
-    let position = window.outer_position().map_err(|_| "无法读取组件位置")?;
-    let previous = window.outer_size().map_err(|_| "无法读取组件大小")?;
-    let scale = window.scale_factor().map_err(|_| "无法读取屏幕缩放")?;
-    let (width, height) = if expanded { (600.0, 276.0) } else { (320.0, 56.0) };
-    let target_width = (width * scale).round() as i64;
-    let target_height = (height * scale).round() as i64;
-    let mut x = i64::from(position.x) + i64::from(previous.width) - target_width;
-    let mut y = i64::from(position.y);
-    if let Ok(Some(monitor)) = window.current_monitor() {
-        let area = monitor.work_area();
-        let left = i64::from(area.position.x);
-        let top = i64::from(area.position.y);
-        let right = left + i64::from(area.size.width);
-        let bottom = top + i64::from(area.size.height);
-        if i64::from(position.y) + i64::from(previous.height) / 2 >= top + i64::from(area.size.height) / 2 {
-            y = i64::from(position.y) + i64::from(previous.height) - target_height;
+async fn import_from_clash_verge(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let (summary, cfg_clone) = {
+        let mut cfg = state.config.lock().unwrap();
+        let summary = migrate::import_from_verge(&mut cfg)?;
+        store::save(&path, &cfg)?;
+        (summary, cfg.clone())
+    };
+    state.gatekeeper.push_log(
+        "ok",
+        format!(
+            "已从 Clash Verge 只读导入：{} 个订阅（{} 个中转节点）、{} 个静态出口节点（已 DPAPI 加密）",
+            summary.relay_subs_imported, summary.relay_nodes_imported, summary.exit_nodes_imported
+        ),
+    );
+    let mihomo = Arc::clone(&state.mihomo);
+    let c = cfg_clone.clone();
+    let d = dir.clone();
+    match tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &d)).await {
+        Ok(Ok(_)) => {
+            state.gatekeeper.push_log("ok", "内置 Mihomo 已加载导入的两跳配置，正在校验锁定出口 IP...");
         }
-        x = x.clamp(left, (right - target_width).max(left));
-        y = y.clamp(top, (bottom - target_height).max(top));
+        Ok(Err(e)) => {
+            state.gatekeeper.push_log("warn", format!("配置已导入，但自动启动内核失败：{e}"));
+        }
+        Err(_) => {}
     }
-    let pos = tauri::PhysicalPosition::new(x.clamp(i32::MIN as i64, i32::MAX as i64) as i32, y.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-    window.set_size(tauri::LogicalSize::new(width, height)).map_err(|_| "无法调整组件大小")?;
-    if window.set_position(pos).is_err() {
-        let _ = window.set_size(previous);
-        let _ = window.set_position(position);
-        return Err("无法调整组件位置".into());
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn save_subscription(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    input: store::SubscriptionInput,
+) -> Result<AppOverview, String> {
+    let daily_port = {
+        let cfg = state.config.lock().unwrap();
+        state.mihomo.is_running().then_some(cfg.daily_port)
+    };
+    let should_fetch = !input.url.trim().is_empty();
+    let has_raw = !input.raw_content.trim().is_empty();
+    let (proxies, sub_info) = if should_fetch {
+        let url_clone = input.url.clone();
+        let prefer_proxy = input.use_proxy.unwrap_or(false);
+        let ua_clone = input.user_agent.clone();
+        let fetched = tauri::async_runtime::spawn_blocking(move || {
+            store::fetch_subscription_smart(&url_clone, prefer_proxy, daily_port, ua_clone.as_deref())
+        })
+        .await
+        .map_err(|_| "下载订阅失败")??;
+        (fetched.proxies, fetched.sub_info)
+    } else if has_raw {
+        let parsed = store::parse_subscription(input.raw_content.as_bytes())?;
+        (parsed, None)
+    } else {
+        (Vec::new(), None)
+    };
+
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let count = proxies.len();
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.upsert_subscription_ex(
+            &input.hop,
+            input.id,
+            input.name.clone(),
+            input.url,
+            proxies,
+            input.source_kind,
+            input.auto_update_hours,
+            input.use_proxy,
+            input.user_agent,
+            sub_info,
+        )?;
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+
+    let count_note = if count > 0 { format!("（{count} 个节点）") } else { String::new() };
+    state.gatekeeper.push_log("ok", format!("已保存{}订阅「{}」{count_note}", if input.hop == "relay" { "中转" } else { "出口" }, input.name));
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let d = dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &d)).await;
     }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn refresh_subscription(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    hop: String,
+    id: String,
+) -> Result<AppOverview, String> {
+    let (url, name, use_proxy, user_agent, daily_port) = {
+        let cfg = state.config.lock().unwrap();
+        let list = if hop == "relay" { &cfg.relay_subscriptions } else { &cfg.exit_subscriptions };
+        let sub = list.iter().find(|s| s.id == id).ok_or("订阅不存在")?;
+        if sub.url.trim().is_empty() {
+            return Err("该配置为本地/文本导入，无远程订阅链接可刷新".into());
+        }
+        (
+            sub.url.clone(),
+            sub.name.clone(),
+            sub.use_proxy,
+            sub.user_agent.clone(),
+            state.mihomo.is_running().then_some(cfg.daily_port),
+        )
+    };
+
+    let fetched = tauri::async_runtime::spawn_blocking(move || {
+        store::fetch_subscription_smart(&url, use_proxy, daily_port, user_agent.as_deref())
+    })
+    .await
+    .map_err(|_| "刷新订阅失败")??;
+
+    let count = fetched.proxies.len();
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.upsert_subscription_ex(&hop, Some(id), name.clone(), String::new(), fetched.proxies, None, None, None, None, fetched.sub_info)?;
+        cfg.reconcile_selections();
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    state.gatekeeper.push_log("ok", format!("已刷新订阅「{name}」（{count} 个节点）"));
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let d = dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &d)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn refresh_all_subscriptions(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<AppOverview, String> {
+    let (targets, daily_port) = {
+        let cfg = state.config.lock().unwrap();
+        let mut list: Vec<(String, String, String, String, bool, Option<String>)> = Vec::new();
+        for s in &cfg.relay_subscriptions {
+            if s.enabled && !s.url.trim().is_empty() {
+                list.push(("relay".into(), s.id.clone(), s.name.clone(), s.url.clone(), s.use_proxy, s.user_agent.clone()));
+            }
+        }
+        for s in &cfg.exit_subscriptions {
+            if s.enabled && !s.url.trim().is_empty() {
+                list.push(("exit".into(), s.id.clone(), s.name.clone(), s.url.clone(), s.use_proxy, s.user_agent.clone()));
+            }
+        }
+        (list, state.mihomo.is_running().then_some(cfg.daily_port))
+    };
+
+    if targets.is_empty() {
+        return Err("没有可刷新的远程 URL 订阅".into());
+    }
+
+    let mut updated_subs = 0usize;
+    let mut total_nodes = 0usize;
+    let mut failed_names: Vec<String> = Vec::new();
+    let mut results: Vec<(String, String, String, store::FetchedSubscription)> = Vec::new();
+
+    for (hop, id, name, url, use_proxy, ua) in targets {
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            store::fetch_subscription_smart(&url, use_proxy, daily_port, ua.as_deref())
+        })
+        .await;
+        match res {
+            Ok(Ok(fetched)) => {
+                updated_subs += 1;
+                total_nodes += fetched.proxies.len();
+                results.push((hop, id, name, fetched));
+            }
+            _ => failed_names.push(name),
+        }
+    }
+
+    if updated_subs == 0 {
+        return Err(format!("全部订阅刷新失败：{}", failed_names.join("、")));
+    }
+
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        for (hop, id, name, fetched) in results {
+            let _ = cfg.upsert_subscription_ex(&hop, Some(id), name, String::new(), fetched.proxies, None, None, None, None, fetched.sub_info);
+        }
+        cfg.reconcile_selections();
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+
+    let fail_note = if failed_names.is_empty() {
+        String::new()
+    } else {
+        format!("，{} 失败", failed_names.join("、"))
+    };
+    state.gatekeeper.push_log("ok", format!("已批量刷新 {updated_subs} 个订阅（共 {total_nodes} 个节点{fail_note}）"));
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let d = dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &d)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn toggle_subscription_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    hop: String,
+    id: String,
+    enabled: bool,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.toggle_subscription_enabled(&hop, &id, enabled)?;
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn delete_subscription(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    hop: String,
+    id: String,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.remove_subscription(&hop, &id)?;
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    state.gatekeeper.push_log("info", "已删除订阅并重新整理节点列表");
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn save_custom_proxy(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    input: store::CustomProxyInput,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let hop_label = if input.hop == "relay" { "中转节点" } else { "静态出口节点" };
+    let node_label = input.name.clone();
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        let entry_id = cfg.upsert_custom_proxy(&input)?;
+        if input.hop == "exit" {
+            cfg.active_exit_ref = Some(format!("custom:{entry_id}"));
+        }
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    state.gatekeeper.push_log("ok", format!("已保存{hop_label}「{node_label}」（凭证已 DPAPI 加密）"));
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn delete_custom_proxy(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    hop: String,
+    id: String,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.remove_custom_proxy(&hop, &id)?;
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn select_relay(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    relay_name: String,
+) -> Result<AppOverview, String> {
+    let path = config_file(&app)?;
+    let fallback_enabled = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.active_relay = Some(relay_name.clone());
+        store::save(&path, &cfg)?;
+        cfg.fallback_enabled
+    };
+    // Instant hot-swap via Mihomo REST API without restarting core; exit IP stays pinned!
+    if state.mihomo.is_running() {
+        state.mihomo.hot_swap_relay(&relay_name, false).await?;
+        if fallback_enabled {
+            // Keep manual choice immediate; user can keep fallback enabled for failure recovery
+            let _ = state.mihomo.set_fallback_mode(false).await;
+        }
+    }
+    state.gatekeeper.push_log("info", format!("热切换中转节点 → {relay_name}（出口 IP 保持锁定，正在复检）"));
+    state.gatekeeper.trigger_probe();
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn toggle_fallback_star(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    relay_name: String,
+) -> Result<AppOverview, String> {
+    let path = config_file(&app)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(pos) = cfg.fallback_pool.iter().position(|n| n == &relay_name) {
+            cfg.fallback_pool.remove(pos);
+        } else {
+            cfg.fallback_pool.push(relay_name);
+        }
+        store::save(&path, &cfg)?;
+    }
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn select_exit(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    exit_ref: String,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.active_exit_ref = Some(exit_ref);
+        cfg.pinned_exit_ip = None; // reset manual override so new exit's IP auto-pins
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    if state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir))
+            .await
+            .map_err(|_| "重载内核失败")??;
+    }
+    state.gatekeeper.push_log("info", "已切换静态出口落地节点，正在重新校验锁定 IP");
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn update_settings(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    patch: store::SettingsPatch,
+) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let path = config_file(&app)?;
+    let mut need_restart = false;
+    let mut fallback_changed = None;
+
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(mode) = patch.daily_mode {
+            if ["rule", "global", "direct"].contains(&mode.as_str()) && cfg.daily_mode != mode {
+                cfg.daily_mode = mode;
+                need_restart = true;
+            }
+        }
+        if let Some(tun) = patch.tun_enabled {
+            if cfg.tun_enabled != tun {
+                cfg.tun_enabled = tun;
+                need_restart = true;
+            }
+        }
+        if let Some(fb) = patch.fallback_enabled {
+            if cfg.fallback_enabled != fb {
+                cfg.fallback_enabled = fb;
+                fallback_changed = Some(fb);
+            }
+        }
+        if let Some(secs) = patch.probe_interval_secs {
+            cfg.probe_interval_secs = secs.clamp(5, 120);
+        }
+        if let Some(th) = patch.recovery_threshold {
+            cfg.recovery_threshold = th.clamp(1, 5);
+        }
+        if patch.clear_pinned_exit_ip == Some(true) {
+            cfg.pinned_exit_ip = None;
+        } else if let Some(ip) = patch.pinned_exit_ip {
+            let trimmed = ip.trim();
+            if trimmed.is_empty() {
+                cfg.pinned_exit_ip = None;
+            } else {
+                trimmed.parse::<IpAddr>().map_err(|_| "请输入有效的 IPv4/IPv6 地址")?;
+                cfg.pinned_exit_ip = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(rules) = patch.custom_daily_rules {
+            cfg.custom_daily_rules = rules;
+            need_restart = true;
+        }
+        if let Some(theme) = patch.theme {
+            if theme == "dark" || theme == "light" {
+                cfg.theme = theme;
+            }
+        }
+        if let Some(port) = patch.daily_port {
+            if port >= 1024 && port != cfg.daily_port {
+                cfg.daily_port = port;
+                need_restart = true;
+            }
+        }
+        store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+
+    if let Some(fb) = fallback_changed {
+        let _ = state.mihomo.set_fallback_mode(fb).await;
+        state.gatekeeper.push_log("info", if fb { "已开启中转故障自动转移" } else { "已切为手动固定中转" });
+    }
+    if need_restart && state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir))
+            .await
+            .map_err(|_| "重载内核失败")??;
+    }
+    sync_watchdog(&state, &cfg_clone);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn start_core(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let cfg = state.config.lock().unwrap().clone();
+    let mihomo = Arc::clone(&state.mihomo);
+    let c = cfg.clone();
+    tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir))
+        .await
+        .map_err(|_| "启动内核失败")??;
+    if cfg.system_proxy_enabled {
+        let _ = state.sysproxy.set_enabled(true, cfg.daily_port);
+    }
+    let tun_note = if cfg.tun_enabled && firewall::is_elevated() { " + TUN 虚拟网卡" } else { "" };
+    state.gatekeeper.push_log("ok", format!("内置 Mihomo 启动成功{tun_note}（日常 :{} / Net Cage 上游 :{}）", cfg.daily_port, cfg.mihomo_cage_port));
+    sync_watchdog(&state, &cfg);
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn stop_core(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<AppOverview, String> {
+    state.mihomo.stop();
+    // Cleanly restore daily system proxy when pausing Mihomo so regular browsing never stalls on dead :7897;
+    state.sysproxy.restore_on_exit();
+    let cfg = state.config.lock().unwrap().clone();
+    sync_watchdog(&state, &cfg);
+    state.gatekeeper.push_log("warn", "内置 Mihomo 已停止，门卫已关闭代理连接");
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn download_core(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let proxy = state.mihomo.is_running().then(|| state.config.lock().unwrap().daily_port);
+    let saved = tauri::async_runtime::spawn_blocking(move || mihomo_core::download_official_mihomo(&dir, proxy))
+        .await
+        .map_err(|_| "下载 Mihomo 内核失败")??;
+    state.gatekeeper.push_log("ok", format!("已下载官方开源 Mihomo 内核：{}", saved.display()));
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn download_geodata(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
+    let proxy = state.mihomo.is_running().then(|| state.config.lock().unwrap().daily_port);
+    let files = tauri::async_runtime::spawn_blocking(move || mihomo_core::download_mrs_geodata(&dir, proxy))
+        .await
+        .map_err(|_| "下载 MRS 规则集失败")??;
+    state.gatekeeper.push_log("ok", format!("已更新 Geodata MRS 规则集：{}", files.join(", ")));
+    if state.mihomo.is_running() {
+        let cfg = state.config.lock().unwrap().clone();
+        let mihomo = Arc::clone(&state.mihomo);
+        let d = app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&cfg, &d))
+            .await
+            .map_err(|_| "重载内核失败")??;
+    }
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayDelayEvent {
+    name: String,
+    delay: i64,
+}
+
+#[tauri::command]
+async fn test_single_relay_delay(state: State<'_, RuntimeState>, relay_name: String) -> Result<Option<u64>, String> {
+    Ok(state.mihomo.test_single_relay_delay(&relay_name).await)
+}
+
+#[tauri::command]
+async fn test_relay_delays(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<HashMap<String, Option<u64>>, String> {
+    let names: Vec<String> = state
+        .config
+        .lock()
+        .unwrap()
+        .collect_relay_proxies()
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    let total = names.len();
+    let app_emit = app.clone();
+    let results = state
+        .mihomo
+        .test_relay_delays_streaming(names, move |name, delay| {
+            let _ = app_emit.emit(
+                "hopway:relay-delay",
+                RelayDelayEvent {
+                    name: name.to_owned(),
+                    delay: delay.map(|v| v as i64).unwrap_or(-1),
+                },
+            );
+        })
+        .await;
+    let reachable: Vec<u64> = results.values().filter_map(|v| *v).collect();
+    let fastest = reachable.iter().min().copied();
+    let summary = match fastest {
+        Some(ms) => format!("中转节点测速完成：{}/{total} 节点可达，最低延迟 {ms} ms", reachable.len()),
+        None => format!("中转节点测速完成：0/{total} 节点可达"),
+    };
+    state.logger.append(if fastest.is_some() { "info" } else { "warn" }, Some("proxy"), summary);
+    Ok(results)
+}
+
+#[tauri::command]
+fn get_logs(state: State<'_, RuntimeState>) -> logger::LogsSnapshot {
+    state.logger.snapshot()
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, RuntimeState>) -> Result<logger::LogsSnapshot, String> {
+    state.logger.clear()?;
+    state.logger.append("info", Some("system"), "用户已手动清空历史日志");
+    Ok(state.logger.snapshot())
+}
+
+#[tauri::command]
+fn open_logs_folder(state: State<'_, RuntimeState>) -> Result<(), String> {
+    state.logger.open_folder()
+}
+
+#[tauri::command]
+fn set_system_proxy(app: tauri::AppHandle, state: State<'_, RuntimeState>, enabled: bool) -> Result<AppOverview, String> {
+    let path = config_file(&app)?;
+    let port = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.system_proxy_enabled = enabled;
+        let _ = store::save(&path, &cfg);
+        cfg.daily_port
+    };
+    state.sysproxy.set_enabled(enabled, port)?;
+    state.gatekeeper.push_log(
+        "info",
+        if enabled {
+            format!("已开启 Windows 日常系统代理（127.0.0.1:{port}，国内直连）；Net Cage 独立运行")
+        } else {
+            "已关闭 Windows 日常系统代理；Net Cage 依然独立锁死运行".into()
+        },
+    );
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+fn probe_now(state: State<'_, RuntimeState>) -> Result<gatekeeper::GatekeeperSnapshot, String> {
+    state.gatekeeper.trigger_probe();
+    Ok(state.gatekeeper.snapshot())
+}
+
+#[tauri::command]
+fn drill_trip(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<gatekeeper::GatekeeperSnapshot, String> {
+    state.gatekeeper.trigger_drill_trip();
+    emit_overview(&app, &state);
+    Ok(state.gatekeeper.snapshot())
+}
+
+#[tauri::command]
+async fn save_caged_app(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    entry: store::CagedAppConfig,
+) -> Result<AppOverview, String> {
+    let path = config_file(&app)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(existing) = cfg.caged_apps.iter_mut().find(|a| a.id == entry.id) {
+            *existing = entry.clone();
+        } else {
+            let mut item = entry.clone();
+            if item.id.trim().is_empty() {
+                item.id = format!("app-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            }
+            cfg.caged_apps.push(item);
+        }
+        store::save(&path, &cfg)?;
+    }
+    state.gatekeeper.push_log("info", format!("已更新 Net Cage 软件配置「{}」", entry.name));
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn remove_caged_app(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    app_id: String,
+) -> Result<AppOverview, String> {
+    let path = config_file(&app)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.caged_apps.retain(|a| a.id != app_id);
+        store::save(&path, &cfg)?;
+    }
+    emit_overview(&app, &state);
+    build_overview(&app, &state)
+}
+
+#[tauri::command]
+async fn apply_firewall_lock(state: State<'_, RuntimeState>, app_id: String) -> Result<(), String> {
+    let (target, port) = {
+        let cfg = state.config.lock().unwrap();
+        let target = cfg.caged_apps.iter().find(|a| a.id == app_id).ok_or("找不到该程序")?;
+        if !target.supports_firewall_lock() {
+            return Err("只有进程保护中的自定义程序可以设置防火墙规则".into());
+        }
+        (target.clone(), cfg.cage_port)
+    };
+    let exe = launcher::resolve_launch_exe(&target)?;
+    let name = target.name.clone();
+    tauri::async_runtime::spawn_blocking(move || firewall::apply_app_lock(&target.id, &target.name, &[exe], port))
+        .await
+        .map_err(|_| "写入防火墙规则失败")??;
+    state.gatekeeper.push_log("ok", format!("已为「{name}」设置进程保护防火墙规则"));
     Ok(())
 }
+
 #[tauri::command]
-fn toggle_maximize_main(app: tauri::AppHandle) -> Result<bool, String> {
-    let window = app.get_webview_window("main").ok_or("未找到主窗口")?;
-    if window.is_maximized().map_err(|_| "无法读取窗口状态")? {
-        window.unmaximize().map_err(|_| "无法还原窗口")?;
-        Ok(false)
-    } else {
-        window.maximize().map_err(|_| "无法最大化窗口")?;
-        Ok(true)
+async fn remove_firewall_lock(state: State<'_, RuntimeState>, app_id: String) -> Result<(), String> {
+    let id = app_id.clone();
+    tauri::async_runtime::spawn_blocking(move || firewall::remove_app_locks(&[&id]))
+        .await
+        .map_err(|_| "移除防火墙规则失败")??;
+    state.gatekeeper.push_log("info", format!("已解除软件 {app_id} 的防火墙规则"));
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_legacy_ai_locks(state: State<'_, RuntimeState>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| firewall::remove_app_locks(store::BUILTIN_AI_IDS))
+        .await
+        .map_err(|_| "还原旧版 AI Cage 规则失败")??;
+    state.gatekeeper.push_log("info", "已还原旧版 AI Cage 防火墙规则");
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_all_firewall_locks(state: State<'_, RuntimeState>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(firewall::clear_all_locks)
+        .await
+        .map_err(|_| "清理防火墙规则失败")??;
+    state.gatekeeper.push_log("info", "已清理 HopWay 的进程保护防火墙规则");
+    Ok(())
+}
+
+#[tauri::command]
+async fn launch_caged(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    app_id: String,
+    url: Option<String>,
+) -> Result<String, String> {
+    // Pre-flight check #1: Core must be running
+    if !state.mihomo.is_running() {
+        let msg = "环境预检未通过：内置 Mihomo 内核未运行，请先启动核心".to_string();
+        state.gatekeeper.push_log("err", &msg);
+        emit_overview(&app, &state);
+        return Err(msg);
     }
-}
-
-#[tauri::command]
-fn chain_options(target: String) -> Result<configure::EditorOptions, String> {
-    configure::editor_options(&target)
-}
-#[tauri::command]
-async fn prepare_chain(app: tauri::AppHandle, draft: configure::Draft) -> Result<configure::PlanPreview, String> {
-    let generation = {
-        let state = app.state::<PlanState>();
-        let mut slot = state.0.lock().map_err(|_| "无法准备配置")?;
-        slot.generation += 1;
-        slot.plan = None;
-        slot.generation
+    // Pre-flight check #2: Net Cage Gatekeeper must be verified & open (pinned static IP)
+    if !state.gatekeeper.is_open() {
+        let msg = "环境预检未通过：Net Cage 当前未处于「出口锁定放行」状态，严禁未校验出口放行！".to_string();
+        state.gatekeeper.push_log("err", &msg);
+        emit_overview(&app, &state);
+        return Err(msg);
+    }
+    let dir = app_data_dir(&app)?;
+    let (target_app, cage_port) = {
+        let cfg = state.config.lock().unwrap();
+        let target = cfg.caged_apps.iter().find(|a| a.id == app_id).cloned().ok_or("找不到该受保护软件")?;
+        (target, cfg.cage_port)
     };
-    let (plan, preview) = tauri::async_runtime::spawn_blocking(move || configure::prepare(draft)).await.map_err(|_| "无法准备配置")??;
-    let state = app.state::<PlanState>();
-    let mut slot = state.0.lock().map_err(|_| "无法准备配置")?;
-    if slot.generation != generation { return Err("预览已取消，请重新校验".into()); }
-    slot.plan = Some(plan);
-    Ok(preview)
-}
-#[tauri::command]
-async fn apply_chain(app: tauri::AppHandle, id: String) -> Result<configure::ApplyResult, String> {
-    let plan = {
-        let state = app.state::<PlanState>();
-        let mut slot = state.0.lock().map_err(|_| "无法写入配置")?;
-        slot.generation += 1;
-        slot.plan.take().ok_or("预览已失效，请重新校验")?
-    };
-    tauri::async_runtime::spawn_blocking(move || configure::apply(plan, &id)).await.map_err(|_| "无法写入配置")?
-}
-#[tauri::command]
-fn cancel_chain(state: State<'_, PlanState>) {
-    if let Ok(mut slot) = state.0.lock() { slot.generation += 1; slot.plan = None; }
-}
-
-fn workspace_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    #[cfg(debug_assertions)]
-    if let Some(path) = env::var_os("HOPWAY_TEST_WORKSPACE") { return Ok(PathBuf::from(path)); }
-    Ok(app.path().app_data_dir().map_err(|_| "无法定位配置保存目录")?.join("workspace-v1.dat"))
-}
-#[tauri::command]
-fn load_workspace(app: tauri::AppHandle, state: State<'_, WorkspaceState>) -> Result<workspace::WorkspaceView, String> {
-    let _lock = state.0.lock().map_err(|_| "无法读取画布")?;
-    Ok(workspace::view(&workspace::load(&workspace_path(&app)?)?))
-}
-#[tauri::command]
-async fn add_subscription(app: tauri::AppHandle, name: String, url: String) -> Result<workspace::WorkspaceView, String> {
-    if name.trim().is_empty() || url.trim().is_empty() { return Err("请填写订阅名称和地址".into()); }
-    let download_url = url.clone();
-    let proxies = tauri::async_runtime::spawn_blocking(move || workspace::fetch_subscription(&download_url)).await.map_err(|_| "订阅下载失败")??;
-    let state = app.state::<WorkspaceState>();
-    let _lock = state.0.lock().map_err(|_| "无法保存订阅")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    workspace::put_subscription(&mut project, name.trim().into(), url.trim().into(), proxies)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-async fn refresh_subscription(app: tauri::AppHandle, id: String) -> Result<workspace::WorkspaceView, String> {
-    let url = {
-        let state = app.state::<WorkspaceState>();
-        let _lock = state.0.lock().map_err(|_| "无法读取订阅")?;
-        let project = workspace::load(&workspace_path(&app)?)?;
-        project.subscriptions.iter().find(|s| s.id == id).map(|s| s.url.clone()).ok_or("订阅已不存在")?
-    };
-    let download_url = url.clone();
-    let proxies = tauri::async_runtime::spawn_blocking(move || workspace::fetch_subscription(&download_url)).await.map_err(|_| "订阅下载失败")??;
-    let state = app.state::<WorkspaceState>();
-    let _lock = state.0.lock().map_err(|_| "无法保存订阅")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    if !project.subscriptions.iter().any(|s| s.id == id && s.url == url) { return Err("订阅已变化，请重新操作".into()); }
-    workspace::replace_subscription(&mut project, &id, proxies)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-async fn edit_subscription(app: tauri::AppHandle, id: String, name: String, url: String) -> Result<workspace::WorkspaceView, String> {
-    if name.trim().is_empty() { return Err("请填写订阅名称".into()); }
-    let new_url = if url.trim().is_empty() { None } else { Some(url.trim().to_owned()) };
-    let proxies = if let Some(download_url) = new_url.clone() {
-        Some(tauri::async_runtime::spawn_blocking(move || workspace::fetch_subscription(&download_url)).await.map_err(|_| "订阅下载失败")??)
-    } else { None };
-    let state = app.state::<WorkspaceState>();
-    let _lock = state.0.lock().map_err(|_| "无法保存订阅")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    workspace::edit_subscription(&mut project, &id, name, new_url, proxies)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-fn save_custom_node(app: tauri::AppHandle, state: State<'_, WorkspaceState>, input: workspace::CustomInput) -> Result<workspace::WorkspaceView, String> {
-    let _lock = state.0.lock().map_err(|_| "无法保存节点")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    workspace::put_custom(&mut project, input)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-fn remove_workspace_node(app: tauri::AppHandle, state: State<'_, WorkspaceState>, id: String) -> Result<workspace::WorkspaceView, String> {
-    let _lock = state.0.lock().map_err(|_| "无法删除节点")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    workspace::remove(&mut project, &id)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-fn save_workspace_layout(app: tauri::AppHandle, state: State<'_, WorkspaceState>, layout: workspace::LayoutInput) -> Result<workspace::WorkspaceView, String> {
-    let _lock = state.0.lock().map_err(|_| "无法保存画布")?;
-    let path = workspace_path(&app)?;
-    let mut project = workspace::load(&path)?;
-    workspace::save_layout(&mut project, layout)?;
-    workspace::save(&path, &project)?;
-    let _ = app.emit("hopway:workspace-changed", ());
-    Ok(workspace::view(&project))
-}
-#[tauri::command]
-async fn prepare_visual_chain(app: tauri::AppHandle, target: String) -> Result<configure::PlanPreview, String> {
-    let (visual, path, bytes) = {
-        let state = app.state::<WorkspaceState>();
-        let _lock = state.0.lock().map_err(|_| "无法读取画布")?;
-        let path = workspace_path(&app)?;
-        let bytes = fs::read(&path).map_err(|_| "请先保存画布配置")?;
-        let project = workspace::load(&path)?;
-        if fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) { return Err("画布已变化，请重新保存".into()); }
-        (workspace::chain(&project)?, path, bytes)
-    };
-    let generation = {
-        let state = app.state::<PlanState>();
-        let mut slot = state.0.lock().map_err(|_| "无法准备配置")?;
-        slot.generation += 1; slot.plan = None; slot.generation
-    };
-    let (mut plan, preview) = tauri::async_runtime::spawn_blocking(move || configure::prepare_visual(&target, visual)).await.map_err(|_| "无法准备配置")??;
-    configure::guard_workspace(&mut plan, &path, &bytes);
-    let state = app.state::<PlanState>();
-    let mut slot = state.0.lock().map_err(|_| "无法准备配置")?;
-    if slot.generation != generation { return Err("预览已取消，请重新校验".into()); }
-    slot.plan = Some(plan);
-    Ok(preview)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LiveCheck { state: String, ip: Option<String>, message: String }
-fn routes_use_static(doc: &Value) -> bool {
-    if field(doc, "mode").and_then(Value::as_str).map(|v| !v.eq_ignore_ascii_case("rule")).unwrap_or(false) { return false; }
-    let mut found_default = false;
-    for rule in seq(field(doc, "rules")).iter().filter_map(Value::as_str) {
-        let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
-        if parts.len() < 2 { return false; }
-        if parts[0].eq_ignore_ascii_case("MATCH") || parts[0].eq_ignore_ascii_case("FINAL") {
-            found_default = parts[1] == configure::STATIC_GROUP || parts[1] == configure::LEGACY_GROUP;
-            break;
+    let msg = {
+        let mut tracked = state.launched_cage_apps.lock().unwrap();
+        if state.exit_cleaned.load(Ordering::SeqCst) {
+            return Err("HopWay 正在退出".into());
         }
-        let mut idx = parts.len() - 1;
-        if parts[idx].eq_ignore_ascii_case("no-resolve") && idx > 0 { idx -= 1; }
-        if ![configure::STATIC_GROUP, configure::LEGACY_GROUP, "DIRECT", "REJECT", "REJECT-DROP", "PASS"].contains(&parts[idx]) { return false; }
-    }
-    found_default
-}
-#[tauri::command]
-async fn verify_visual_live(target: String, exit_node: String, expected_ip: Option<String>) -> Result<LiveCheck, String> {
-    if target != "verge" || !exit_node.starts_with("__hopway_") { return Err("校验参数无效".into()); }
-    let expected = expected_ip.filter(|v| !v.trim().is_empty()).map(|v| v.parse::<IpAddr>().map_err(|_| "出口 IP 无效".to_string())).transpose()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let raw = fs::read_to_string(config_path()).map_err(|_| "无法读取客户端运行配置")?;
-        let doc: Value = serde_yaml::from_str(&raw).map_err(|_| "客户端运行配置无效")?;
-        let group = seq(field(&doc, "proxy-groups")).iter().find(|g| matches!(field(g, "name").and_then(Value::as_str), Some(configure::STATIC_GROUP) | Some(configure::LEGACY_GROUP)));
-        let present = group.map(|g| seq(field(g, "proxies")).iter().any(|v| v.as_str() == Some(exit_node.as_str()))).unwrap_or(false)
-            && seq(field(&doc, "proxies")).iter().any(|p| field(p, "name").and_then(Value::as_str) == Some(exit_node.as_str()));
-        if !present { return Ok(LiveCheck { state: "waiting".into(), ip: None, message: "等待客户端重新应用配置".into() }); }
-        let port = field(&doc, "mixed-port").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).filter(|v| *v > 0).ok_or("未找到客户端本地代理端口")?;
-        let Some(ip) = get_ip(port) else { return Ok(LiveCheck { state: "failed".into(), ip: None, message: "客户端出口探测失败".into() }) };
-        let routes_ok = routes_use_static(&doc);
-        let (state, message) = match expected.map(|expected| ip.parse::<IpAddr>().ok() == Some(expected)) {
-            Some(true) if routes_ok => ("ok", "客户端出口与链路一致".to_string()),
-            Some(true) => ("partial", "出口可达，但部分规则或模式未指向链路组".to_string()),
-            Some(false) => ("mismatch", "客户端出口与期望 IP 不一致，请检查策略组选择".to_string()),
-            None => ("partial", "出口为域名节点，无法按 IP 比对；请确认 HopWay 组选中链尾".to_string()),
-        };
-        Ok(LiveCheck { state: state.into(), ip: Some(ip), message })
-    }).await.map_err(|_| "客户端出口校验失败")?
+        tracked.retain_mut(launcher::TrackedCagedProcess::is_running);
+        if target_app.is_ai_app() && tracked.iter().any(|item| item.app_id == app_id) {
+            return Ok(format!("「{}」已由 AI Cage 启动", target_app.name));
+        }
+        let (process, msg) = launcher::launch_caged_app(&target_app, cage_port, &dir, url.as_deref())?;
+        tracked.push(process);
+        msg
+    };
+    state.gatekeeper.push_log("ok", &msg);
+    emit_overview(&app, &state);
+    Ok(msg)
 }
 
-// Clip the native window as well as the HTML, so the transparent corners do
-// not leave a rectangular Windows frame. Region sizes are physical pixels.
+// ---------------- Window Controls ----------------
+
+#[tauri::command]
+fn show_main(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+#[tauri::command]
+fn hide_main(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); }
+}
+#[tauri::command]
+fn minimize_main(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") { let _ = w.minimize(); }
+}
+#[tauri::command]
+fn toggle_maximize_main(app: tauri::AppHandle) -> bool {
+    let Some(w) = app.get_webview_window("main") else { return false };
+    let next = !w.is_maximized().unwrap_or(false);
+    if next { let _ = w.maximize(); } else { let _ = w.unmaximize(); }
+    next
+}
+#[tauri::command]
+fn show_widget(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("widget") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+#[tauri::command]
+fn hide_widget(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("widget") { let _ = w.hide(); }
+}
+fn widget_logical_size(dock: &str, expanded: bool) -> (f64, f64) {
+    if expanded {
+        (376.0, 252.0)
+    } else {
+        match dock {
+            "right" | "left" => (82.0, 236.0),
+            "top" => (272.0, 64.0),
+            _ => (256.0, 72.0),
+        }
+    }
+}
+
+fn evaluate_widget_snap(app: &tauri::AppHandle) {
+    let Some(ws) = app.try_state::<WidgetDockState>() else { return };
+    let (cur_dock, expanded) = {
+        let g = ws.0.lock().unwrap();
+        (g.dock.clone(), g.expanded)
+    };
+    if expanded { return; }
+    let Some(w) = app.get_webview_window("widget") else { return };
+    let (Ok(pos), Ok(size), Ok(scale)) = (w.outer_position(), w.outer_size(), w.scale_factor()) else { return };
+    let Some(mon) = w.current_monitor().ok().flatten().or_else(|| app.primary_monitor().ok().flatten()) else { return };
+    let work = mon.work_area();
+    let snap_dist = (72.0 * scale).round() as i32;
+    let unsnap_dist = (84.0 * scale).round() as i32;
+
+    // Signed distance from edges (negative when dragged past screen bezel — still snaps!)
+    let d_top = pos.y - work.position.y;
+    let d_left = pos.x - work.position.x;
+    let d_right = (work.position.x + work.size.width as i32) - (pos.x + size.width as i32);
+
+    let next_dock = if d_right <= snap_dist && d_right <= d_top && d_right <= d_left {
+        "right"
+    } else if d_left <= snap_dist && d_left <= d_top {
+        "left"
+    } else if d_top <= snap_dist {
+        "top"
+    } else if cur_dock != "float" && d_top > unsnap_dist && d_right > unsnap_dist && d_left > unsnap_dist {
+        "float"
+    } else {
+        cur_dock.as_str()
+    };
+
+    if next_dock != cur_dock || next_dock != "float" {
+        apply_widget_geometry(app, next_dock, false, false);
+    }
+}
+
+fn apply_widget_geometry(app: &tauri::AppHandle, dock: &str, expanded: bool, explicit_snap: bool) {
+    let Some(w) = app.get_webview_window("widget") else { return };
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (lw, lh) = widget_logical_size(dock, expanded);
+    let target_pw = (lw * scale).round() as i32;
+    let target_ph = (lh * scale).round() as i32;
+
+    if let Some(ws) = app.try_state::<WidgetDockState>() {
+        let mut g = ws.0.lock().unwrap();
+        g.dock = dock.to_owned();
+        g.expanded = expanded;
+        g.ignore_move_until = std::time::Instant::now() + std::time::Duration::from_millis(450);
+    }
+
+    let monitor = w.current_monitor().ok().flatten().or_else(|| app.primary_monitor().ok().flatten());
+    let cur_pos = w.outer_position().ok();
+    let cur_size = w.outer_size().ok();
+
+    // Temporarily unlock resizable + low min_size so Windows never clamps narrow vertical dock (68px) to default min width
+    let _ = w.set_resizable(true);
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(40.0, 30.0)));
+    let _ = w.set_size(tauri::LogicalSize::new(lw, lh));
+
+    let actual_size = w.outer_size().ok();
+    let pw = actual_size.map(|s| s.width as i32).unwrap_or(target_pw);
+    let ph = actual_size.map(|s| s.height as i32).unwrap_or(target_ph);
+
+    if let Some(mon) = monitor {
+        let work = mon.work_area();
+        let left = work.position.x;
+        let top = work.position.y;
+        let right = left + work.size.width as i32;
+        let bottom = top + work.size.height as i32;
+        let pad = (10.0 * scale).round() as i32;
+
+        let cur_x = cur_pos.map(|p| p.x).unwrap_or(right - pw - pad);
+        let cur_y = cur_pos.map(|p| p.y).unwrap_or(top + (work.size.height as i32 - ph) / 2);
+        let cur_w = cur_size.map(|s| s.width as i32).unwrap_or(pw);
+        let cur_h = cur_size.map(|s| s.height as i32).unwrap_or(ph);
+
+        let clamp_x = |x: i32| x.clamp(left, (right - pw).max(left));
+        let clamp_y = |y: i32| y.clamp(top, (bottom - ph).max(top));
+
+        let (nx, ny) = match dock {
+            "top" => {
+                let target_x = if explicit_snap && !expanded {
+                    left + (work.size.width as i32 - pw) / 2
+                } else {
+                    cur_x + (cur_w - pw) / 2
+                };
+                (clamp_x(target_x), if expanded { top + pad } else { top })
+            }
+            "right" => {
+                let target_y = if explicit_snap && !expanded {
+                    top + (work.size.height as i32 - ph) / 2
+                } else {
+                    cur_y + (cur_h - ph) / 2
+                };
+                let target_x = if expanded { (right - pw - pad).max(left) } else { (right - pw).max(left) };
+                (target_x, clamp_y(target_y))
+            }
+            "left" => {
+                let target_y = if explicit_snap && !expanded {
+                    top + (work.size.height as i32 - ph) / 2
+                } else {
+                    cur_y + (cur_h - ph) / 2
+                };
+                (if expanded { left + pad } else { left }, clamp_y(target_y))
+            }
+            _ => {
+                let target_x = if explicit_snap && !expanded {
+                    right - pw - pad * 2
+                } else {
+                    cur_x + (cur_w - pw) / 2
+                };
+                let target_y = if explicit_snap && !expanded {
+                    bottom - ph - pad * 2
+                } else {
+                    cur_y + (cur_h - ph) / 2
+                };
+                (clamp_x(target_x), clamp_y(target_y))
+            }
+        };
+        let _ = w.set_position(tauri::PhysicalPosition::new(nx, ny));
+    }
+
+    let _ = w.set_resizable(false);
+    let _ = app.emit(
+        "hopway:widget-dock",
+        WidgetDockInfo { dock: dock.to_owned(), expanded },
+    );
+}
+
+#[tauri::command]
+fn get_widget_dock(state: State<'_, WidgetDockState>) -> WidgetDockInfo {
+    let g = state.0.lock().unwrap();
+    WidgetDockInfo { dock: g.dock.clone(), expanded: g.expanded }
+}
+
+#[tauri::command]
+fn set_widget_dock(app: tauri::AppHandle, dock: String) {
+    let valid = match dock.as_str() {
+        "top" | "right" | "left" => dock.as_str(),
+        _ => "float",
+    };
+    apply_widget_geometry(&app, valid, false, true);
+}
+
 #[cfg(windows)]
-fn update_window_region(window: &tauri::Window) {
-    use std::{collections::HashMap, sync::OnceLock};
+fn is_left_mouse_down() -> bool {
+    extern "system" {
+        fn GetAsyncKeyState(vKey: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_left_mouse_down() -> bool { false }
+
+#[tauri::command]
+async fn snap_widget_after_drag(app: tauri::AppHandle) {
+    while is_left_mouse_down() {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    evaluate_widget_snap(&app);
+}
+
+#[tauri::command]
+fn set_widget_expanded(app: tauri::AppHandle, state: State<'_, WidgetDockState>, expanded: bool) {
+    let dock = state.0.lock().unwrap().dock.clone();
+    apply_widget_geometry(&app, &dock, expanded, false);
+}
+
+fn spawn_elevated_self() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|_| "无法获取当前程序路径")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let ps = PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let exe_quoted = exe.to_string_lossy().replace('\'', "''");
+        let cmd = format!("Start-Process -FilePath '{exe_quoted}' -ArgumentList '--no-auto-elevate' -Verb RunAs");
+        let status = std::process::Command::new(ps)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .status()
+            .map_err(|_| "无法请求管理员权限（UAC）")?;
+        if !status.success() {
+            return Err("已取消管理员权限请求".into());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
+        let sh = format!("'{exe_escaped}' --no-auto-elevate >/dev/null 2>&1 &");
+        let apple = format!("do shell script \"{}\" with administrator privileges", sh.replace('\\', "\\\\").replace('"', "\\\""));
+        let status = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &apple])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|_| "无法请求 macOS 管理员授权")?;
+        if !status.success() {
+            return Err("已取消 macOS 管理员授权".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = exe;
+        Err("当前系统暂不支持自动提权".into())
+    }
+}
+
+#[tauri::command]
+fn relaunch_as_admin(app: tauri::AppHandle, state: State<'_, RuntimeState>, enable_tun: bool) -> Result<(), String> {
+    if enable_tun {
+        let path = config_file(&app)?;
+        let mut cfg = state.config.lock().unwrap();
+        cfg.tun_enabled = true;
+        store::save(&path, &cfg)?;
+    }
+
+    // Stop current core & restore sysproxy cleanly BEFORE launching elevated instance so ports are free
+    state.mihomo.stop();
+    state.sysproxy.restore_on_exit();
+
+    spawn_elevated_self()?;
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn update_window_region(window: &tauri::Window, _dock_override: Option<&str>) {
+    if window.label() != "main" {
+        return;
+    }
+    use std::sync::OnceLock;
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     static LAST_REGION: OnceLock<Mutex<HashMap<String, (u32, u32, i32, bool)>>> = OnceLock::new();
-    let radius = match window.label() { "main" => 24.0, "widget" => 26.0, _ => return };
+    let radius = 20.0;
     let (Ok(hwnd), Ok(size), Ok(scale)) = (window.hwnd(), window.outer_size(), window.scale_factor()) else { return };
     let maximized = window.is_maximized().unwrap_or(false);
-    let diameter = (radius * scale * 2.0).round() as i32;
-    let state = (size.width, size.height, diameter, maximized);
+    let r = (radius * scale).round() as i32;
+    let diameter = r * 2;
+    let key = (size.width, size.height, diameter, maximized);
     let Ok(mut last) = LAST_REGION.get_or_init(|| Mutex::new(HashMap::new())).lock() else { return };
-    if last.get(window.label()) == Some(&state) { return; }
-    last.insert(window.label().to_owned(), state);
+    if last.get(window.label()) == Some(&key) { return; }
+    last.insert(window.label().to_owned(), key);
     drop(last);
     if maximized {
         unsafe { SetWindowRgn(hwnd.0 as _, std::ptr::null_mut(), 1); }
         return;
     }
-    let Ok(width) = i32::try_from(size.width) else { return };
-    let Ok(height) = i32::try_from(size.height) else { return };
+    let (Ok(width), Ok(height)) = (i32::try_from(size.width), i32::try_from(size.height)) else { return };
     if width <= 0 || height <= 0 { return; }
     unsafe {
         let region = CreateRoundRectRgn(0, 0, width.saturating_add(1), height.saturating_add(1), diameter, diameter);
-        if !region.is_null() && SetWindowRgn(hwnd.0 as _, region, 1) == 0 { DeleteObject(region); }
+        if !region.is_null() && SetWindowRgn(hwnd.0 as _, region, 1) == 0 {
+            DeleteObject(region);
+        }
     }
 }
 
 fn main() {
     tauri::Builder::default()
-        .manage(AppState(Mutex::new(Inner { snapshot: Snapshot::default(), generation: 0 })))
-        .manage(TrayItems(Mutex::new(None)))
-        .manage(PlanState(Mutex::new(PlanSlot { generation: 0, plan: None })))
-        .manage(WorkspaceState(Mutex::new(())))
+        .manage(TrayHandles(Mutex::new(None)))
+        .manage(WidgetDockState::default())
         .setup(|app| {
-            #[cfg(windows)]
-            for label in ["main", "widget"] {
-                if let Some(window) = app.get_webview_window(label) {
-                    let webview: &tauri::Webview<tauri::Wry> = window.as_ref();
-                    update_window_region(&webview.window());
+            let cfg_path = config_file(app.handle()).expect("data dir");
+            let initial_cfg = store::load(&cfg_path).unwrap_or_default();
+
+            // If user enabled TUN mode previously, auto-request elevation on launch so TUN virtual NIC
+            // comes up immediately for Codex / Antigravity without silently falling back to non-TUN.
+            if initial_cfg.tun_enabled
+                && !firewall::is_elevated()
+                && !std::env::args().any(|a| a == "--no-auto-elevate")
+            {
+                if spawn_elevated_self().is_ok() {
+                    std::process::exit(0);
                 }
             }
+
+            let cage_port = initial_cfg.cage_port;
+            let upstream_port = initial_cfg.mihomo_cage_port;
+            let data_dir = app_data_dir(app.handle()).expect("data dir");
+
+            let persistent_logger = logger::PersistentLogger::open(&data_dir);
+            persistent_logger.append("info", Some("system"), format!("HopWay 已启动（管理员权限：{}）", if firewall::is_elevated() { "是" } else { "否" }));
+
+            let mihomo = Arc::new(mihomo_core::MihomoManager::default());
+            let gate = gatekeeper::Gatekeeper::new(cage_port, upstream_port);
+            gate.attach_logger(Arc::clone(&persistent_logger));
+
+            let runtime = RuntimeState {
+                config: Mutex::new(initial_cfg.clone()),
+                mihomo: Arc::clone(&mihomo),
+                gatekeeper: Arc::clone(&gate),
+                logger: Arc::clone(&persistent_logger),
+                sysproxy: sysproxy::SystemProxyGuard::default(),
+                launched_cage_apps: Mutex::new(Vec::new()),
+                exit_cleaned: AtomicBool::new(false),
+            };
+            sync_watchdog(&runtime, &initial_cfg);
+            app.manage(runtime);
+
+            // Spawn Fail-Closed Net Cage Gatekeeper proxy + Watchdog + Auto-Start Mihomo on Tokio runtime
+            let gate_listener = Arc::clone(&gate);
+            let gate_watchdog = Arc::clone(&gate);
+            let app_handle = app.handle().clone();
+            let auto_app = app.handle().clone();
+            let auto_cfg = initial_cfg.clone();
+            let auto_dir = app_data_dir(app.handle()).expect("data dir");
+            tauri::async_runtime::spawn(async move {
+                gatekeeper::spawn_listener(gate_listener, cage_port);
+                gatekeeper::spawn_watchdog(gate_watchdog, move |snap| {
+                    let _ = app_handle.emit("hopway:gate", snap.clone());
+                    if let Some(st) = app_handle.try_state::<RuntimeState>() {
+                        let cfg = st.config.lock().unwrap().clone();
+                        update_tray(&app_handle, &cfg, &snap);
+                    }
+                });
+
+                // Auto-start built-in Mihomo if user already configured nodes and core binary exists
+                let has_nodes = auto_cfg.resolve_active_exit().is_some() || !auto_cfg.collect_relay_proxies().is_empty();
+                let has_bin = mihomo_core::find_core_binary(&auto_dir, auto_cfg.core_binary_override.as_deref()).is_some();
+                if has_nodes && has_bin {
+                    if let Some(st) = auto_app.try_state::<RuntimeState>() {
+                        let mihomo_ref = Arc::clone(&st.mihomo);
+                        let c = auto_cfg.clone();
+                        let d = auto_dir.clone();
+                        match tauri::async_runtime::spawn_blocking(move || mihomo_ref.start_or_restart(&c, &d)).await {
+                            Ok(Ok(_)) => {
+                                if auto_cfg.system_proxy_enabled {
+                                    let _ = st.sysproxy.set_enabled(true, auto_cfg.daily_port);
+                                }
+                                let tun_note = if auto_cfg.tun_enabled && firewall::is_elevated() { " + TUN 虚拟网卡" } else { "" };
+                                let proxy_note = if auto_cfg.system_proxy_enabled { " + 系统代理" } else { "" };
+                                st.gatekeeper.push_log("ok", format!("已自动启动内置 Mihomo{tun_note}{proxy_note}，正在校验出口 IP..."));
+                                sync_watchdog(&st, &auto_cfg);
+                                emit_overview(&auto_app, &st);
+
+                                // Auto-download official MRS China direct rulesets in background if not yet present
+                                if !mihomo_core::geodata_status(&auto_dir).0 {
+                                    let geo_app = auto_app.clone();
+                                    let geo_dir = auto_dir.clone();
+                                    let daily_p = auto_cfg.daily_port;
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                        let dir_c = geo_dir.clone();
+                                        let dl = tauri::async_runtime::spawn_blocking(move || {
+                                            mihomo_core::download_mrs_geodata(&dir_c, Some(daily_p))
+                                                .or_else(|_| mihomo_core::download_mrs_geodata(&dir_c, None))
+                                        })
+                                        .await;
+                                        if let Ok(Ok(files)) = dl {
+                                            if let Some(st) = geo_app.try_state::<RuntimeState>() {
+                                                let c = st.config.lock().unwrap().clone();
+                                                let mihomo_r = Arc::clone(&st.mihomo);
+                                                let d = geo_dir.clone();
+                                                if st.mihomo.is_running() {
+                                                    match tauri::async_runtime::spawn_blocking(move || mihomo_r.start_or_restart(&c, &d)).await {
+                                                        Ok(Ok(_)) => {
+                                                            st.gatekeeper.push_log("ok", format!("已自动补全 {} 个国内直连 MRS 规则集（geosite-cn + geoip-cn），国内网站自动直连生效", files.len()));
+                                                        }
+                                                        Ok(Err(e)) => {
+                                                            st.gatekeeper.push_log("err", format!("MRS 规则集已下载，但重载内核失败：{e}"));
+                                                        }
+                                                        Err(_) => {}
+                                                    }
+                                                } else {
+                                                    st.gatekeeper.push_log("ok", format!("已自动补全 {} 个国内直连 MRS 规则集（geosite-cn + geoip-cn）", files.len()));
+                                                }
+                                                emit_overview(&geo_app, &st);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                st.gatekeeper.push_log("warn", format!("自动启动内核未就绪：{e}"));
+                                emit_overview(&auto_app, &st);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            });
+
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                let webview: &tauri::Webview<tauri::Wry> = window.as_ref();
+                update_window_region(&webview.window(), None);
+            }
+
+            // Explicitly set freshly embedded HopWay app icon on window & system tray
+            #[cfg(windows)]
+            {
+                let app_icon_hi = tauri::include_image!("icons/128x128.png");
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.set_icon(app_icon_hi);
+                }
+            }
+            let tray_icon_img = tauri::include_image!("icons/64x64.png");
+
+            // Background FlClash-style scheduled subscription auto-update checker (every 15 min)
+            let sub_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(900));
+                ticker.tick().await; // skip immediate first tick at startup
+                loop {
+                    ticker.tick().await;
+                    let due: Vec<(String, String, String, String, bool, Option<String>, Option<u16>)> = {
+                        let Some(st) = sub_app.try_state::<RuntimeState>() else { continue };
+                        let cfg = st.config.lock().unwrap();
+                        let now = store::now_unix();
+                        let dp = st.mihomo.is_running().then_some(cfg.daily_port);
+                        let mut out = Vec::new();
+                        for (hop, list) in [("relay", &cfg.relay_subscriptions), ("exit", &cfg.exit_subscriptions)] {
+                            for s in list {
+                                if s.enabled && s.auto_update_hours > 0 && !s.url.trim().is_empty() {
+                                    let interval_secs = (s.auto_update_hours as u64) * 3600;
+                                    if now.saturating_sub(s.updated_at) >= interval_secs {
+                                        out.push((hop.to_owned(), s.id.clone(), s.name.clone(), s.url.clone(), s.use_proxy, s.user_agent.clone(), dp));
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+                    if due.is_empty() { continue; }
+                    let mut any_updated = false;
+                    for (hop, id, name, url, use_proxy, ua, dp) in due {
+                        if let Ok(Ok(fetched)) = tauri::async_runtime::spawn_blocking(move || {
+                            store::fetch_subscription_smart(&url, use_proxy, dp, ua.as_deref())
+                        }).await {
+                            if let (Some(st), Ok(path)) = (sub_app.try_state::<RuntimeState>(), config_file(&sub_app)) {
+                                let count = fetched.proxies.len();
+                                let mut cfg = st.config.lock().unwrap();
+                                if cfg.upsert_subscription_ex(&hop, Some(id), name.clone(), String::new(), fetched.proxies, None, None, None, None, fetched.sub_info).is_ok() {
+                                    cfg.reconcile_selections();
+                                    let _ = store::save(&path, &cfg);
+                                    st.gatekeeper.push_log("info", format!("定时自动刷新订阅「{name}」成功（{count} 个节点）"));
+                                    any_updated = true;
+                                }
+                            }
+                        }
+                    }
+                    if any_updated {
+                        if let (Some(st), Ok(dir)) = (sub_app.try_state::<RuntimeState>(), app_data_dir(&sub_app)) {
+                            let cfg_clone = st.config.lock().unwrap().clone();
+                            if st.mihomo.is_running() {
+                                let mihomo = Arc::clone(&st.mihomo);
+                                let c = cfg_clone.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+                            }
+                            sync_watchdog(&st, &cfg_clone);
+                            emit_overview(&sub_app, &st);
+                        }
+                    }
+                }
+            });
+
             if let (Some(widget), Ok(Some(monitor))) = (app.get_webview_window("widget"), app.primary_monitor()) {
                 if let Ok(size) = widget.outer_size() {
                     let work = monitor.work_area();
@@ -590,85 +1560,136 @@ fn main() {
                     let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
                 }
             }
-            let route = MenuItem::with_id(app, "route", "链路：读取中", false, None::<&str>)?;
-            let ip = MenuItem::with_id(app, "ip", "出口 IP：尚未探测", false, None::<&str>)?;
-            let main = MenuItem::with_id(app, "main", "打开主窗口", true, None::<&str>)?;
-            let widget = MenuItem::with_id(app, "widget", "显示桌面卡片", true, None::<&str>)?;
-            let hide = MenuItem::with_id(app, "hide", "隐藏桌面卡片", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 HopWay", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&route, &ip, &main, &widget, &hide, &quit])?;
-            *app.state::<TrayItems>().0.lock().unwrap() = Some((route, ip));
-            TrayIconBuilder::new().icon(app.default_window_icon().unwrap().clone()).tooltip("HopWay · 跳径")
-                .menu(&menu).show_menu_on_left_click(true)
+
+            let status_item = MenuItem::with_id(app, "status", "Net Cage：内核未启动", false, None::<&str>)?;
+            let route_item = MenuItem::with_id(app, "route", "链路：待配置", false, None::<&str>)?;
+            let main_item = MenuItem::with_id(app, "main", "打开主窗口", true, None::<&str>)?;
+            let widget_item = MenuItem::with_id(app, "widget", "显示悬浮窗", true, None::<&str>)?;
+            let hide_item = MenuItem::with_id(app, "hide", "隐藏悬浮窗", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 HopWay（同步关闭 AI Cage 应用）", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&status_item, &route_item, &main_item, &widget_item, &hide_item, &quit_item])?;
+            *app.state::<TrayHandles>().0.lock().unwrap() = Some((status_item, route_item));
+
+            TrayIconBuilder::new()
+                .icon(tray_icon_img)
+                .tooltip("HopWay · Net Cage")
+                .menu(&menu)
+                .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "main" => show_main(app.clone()), "widget" => show_widget(app.clone()), "hide" => hide_widget(app.clone()), "quit" => app.exit(0), _ => ()
-                }).build(app)?;
+                    "main" => show_main(app.clone()),
+                    "widget" => show_widget(app.clone()),
+                    "hide" => hide_widget(app.clone()),
+                    "quit" => {
+                        if let Some(st) = app.try_state::<RuntimeState>() {
+                            cleanup_on_exit(&st);
+                        }
+                        app.exit(0);
+                    }
+                    _ => (),
+                })
+                .build(app)?;
+
             Ok(())
         })
         .on_window_event(|window, event| {
             #[cfg(windows)]
             if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) {
-                update_window_region(window);
+                update_window_region(window, None);
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); }
+            if window.label() == "widget" {
+                if let tauri::WindowEvent::Moved(_) = event {
+                    let app_handle = window.app_handle().clone();
+                    if let Some(ws) = app_handle.try_state::<WidgetDockState>() {
+                        let seq_opt = {
+                            let mut g = ws.0.lock().unwrap();
+                            if g.expanded || std::time::Instant::now() < g.ignore_move_until {
+                                None
+                            } else {
+                                g.move_seq = g.move_seq.wrapping_add(1);
+                                Some(g.move_seq)
+                            }
+                        };
+                        if let Some(seq) = seq_opt {
+                            tauri::async_runtime::spawn(async move {
+                                // On Windows wait for mouse release + 70ms; on macOS settle 260ms after last move event
+                                let mut waited = 0u32;
+                                while is_left_mouse_down() && waited < 600 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                                    waited += 1;
+                                }
+                                let settle_ms = if cfg!(windows) { 70 } else { 260 };
+                                tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+                                let Some(ws) = app_handle.try_state::<WidgetDockState>() else { return };
+                                let still_latest = {
+                                    let g = ws.0.lock().unwrap();
+                                    g.move_seq == seq && !g.expanded
+                                };
+                                if still_latest && !is_left_mouse_down() {
+                                    evaluate_widget_snap(&app_handle);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot, get_relay_selections, probe_egress, show_main, show_widget, hide_widget, hide_main, minimize_main, set_widget_expanded, toggle_maximize_main, chain_options, prepare_chain, apply_chain, cancel_chain, load_workspace, add_subscription, edit_subscription, refresh_subscription, save_custom_node, remove_workspace_node, save_workspace_layout, prepare_visual_chain, verify_visual_live])
-        .run(tauri::generate_context!())
-        .expect("HopWay failed to start");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn extracts_chain_without_secrets_and_does_not_infer_selected_node() {
-        let config = "mixed-port: 7890\nproxies:\n  - name: ExitNode\n    type: socks5\n    server: private.example\n    password: secret-value\n    dialer-proxy: Relay\nproxy-groups:\n  - name: Relay\n    type: select\n    proxies: [A, B]\n  - name: Static\n    type: select\n    proxies: [ExitNode, DIRECT]\nrules: ['MATCH,Static']\n";
-        let s = parse_config("verge", "verge", config, (true, Some(7890)));
-        assert_eq!(s.relay.as_deref(), Some("Relay"));
-        assert_eq!(s.relay_kind.as_deref(), Some("策略组"));
-        assert_eq!(s.static_node.as_deref(), Some("ExitNode"));
-        assert_eq!(s.route_target.as_deref(), Some("Static"));
-        assert!(s.system_proxy_matches);
-    }
-    #[test]
-    fn missing_or_invalid_configuration_never_reports_a_connection() {
-        let s = parse_config("auto", "verge", "not: [valid", (false, None));
-        assert!(!s.config_found);
-        assert!(s.ip.is_none());
-        assert_eq!(s.probe_state, "idle");
-    }
-    #[test]
-    fn relay_flag_uses_unambiguous_node_labels() {
-        assert_eq!(region_from_node_name("🇭🇰香港高速01").as_deref(), Some("hk"));
-        assert_eq!(region_from_node_name("日本 东京 03").as_deref(), Some("jp"));
-        assert_eq!(region_from_node_name("🇭🇰香港 → 🇯🇵日本"), None);
-        assert_eq!(region_from_node_name("unknown relay"), None);
-    }
-    #[test]
-    fn direct_relay_flag_requires_a_configured_proxy() {
-        let prefix = "mixed-port: 7890\nproxies:\n - name: '__hopway_x1_exit::ExitNode'\n   dialer-proxy: '🇭🇰香港01'\n";
-        let valid = format!("{prefix} - name: '🇭🇰香港01'\n");
-        assert_eq!(parse_config("auto", "verge", &valid, (false, None)).relay_region.as_deref(), Some("hk"));
-        assert_eq!(parse_config("auto", "verge", prefix, (false, None)).relay_region, None);
-    }
-    #[test]
-    fn displays_each_managed_relay_in_order_without_private_fields() {
-        let config = "proxies:\n - name: '__hopway_ab_r1::日本 JP'\n   dialer-proxy: '🇭🇰香港'\n   server: private.example\n - name: '🇭🇰香港'\n - name: '__hopway_ab_exit::出口'\n   type: socks5\n   dialer-proxy: '__hopway_ab_r1::日本 JP'\nproxy-groups:\n - name: HopWay\n   type: select\n   proxies: ['__hopway_ab_exit::出口']\nrules: ['MATCH,HopWay']\n";
-        let snapshot = parse_config("verge", "verge", config, (false, None));
-        assert_eq!(snapshot.relays.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["🇭🇰香港", "日本 JP"]);
-        assert_eq!(snapshot.relays[0].region.as_deref(), Some("hk"));
-        assert_eq!(snapshot.relays[1].region.as_deref(), Some("jp"));
-        assert_eq!(snapshot.static_node.as_deref(), Some("出口"));
-        assert!(!serde_json::to_string(&snapshot).unwrap().contains("private.example"));
-    }
-    #[test]
-    fn live_check_requires_all_proxy_rules_and_default_to_use_static() {
-        let good: Value = serde_yaml::from_str("mode: rule\nrules: ['DOMAIN,a,DIRECT', 'PROCESS-NAME,x,HopWay', 'MATCH,HopWay']\n").unwrap();
-        let bad: Value = serde_yaml::from_str("mode: rule\nrules: ['DOMAIN,a,Airport', 'MATCH,HopWay']\n").unwrap();
-        let global: Value = serde_yaml::from_str("mode: global\nrules: ['MATCH,HopWay']\n").unwrap();
-        assert!(routes_use_static(&good));
-        assert!(!routes_use_static(&bad));
-        assert!(!routes_use_static(&global));
-    }
-
+        .invoke_handler(tauri::generate_handler![
+            get_overview,
+            import_from_clash_verge,
+            save_subscription,
+            refresh_subscription,
+            refresh_all_subscriptions,
+            toggle_subscription_enabled,
+            delete_subscription,
+            save_custom_proxy,
+            delete_custom_proxy,
+            select_relay,
+            toggle_fallback_star,
+            select_exit,
+            update_settings,
+            start_core,
+            stop_core,
+            download_core,
+            download_geodata,
+            test_single_relay_delay,
+            test_relay_delays,
+            get_logs,
+            clear_logs,
+            open_logs_folder,
+            set_system_proxy,
+            probe_now,
+            drill_trip,
+            save_caged_app,
+            remove_caged_app,
+            apply_firewall_lock,
+            list_firewall_rules,
+            remove_legacy_ai_locks,
+            remove_firewall_lock,
+            clear_all_firewall_locks,
+            launch_caged,
+            show_main,
+            hide_main,
+            minimize_main,
+            toggle_maximize_main,
+            show_widget,
+            hide_widget,
+            get_widget_dock,
+            set_widget_dock,
+            snap_widget_after_drag,
+            set_widget_expanded,
+            relaunch_as_admin,
+        ])
+        .build(tauri::generate_context!())
+        .expect("HopWay failed to build")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<RuntimeState>() {
+                    cleanup_on_exit(&st);
+                }
+            }
+        });
 }

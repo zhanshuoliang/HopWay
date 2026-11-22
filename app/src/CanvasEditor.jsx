@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { addEdge, Background, Controls, Handle, MarkerType, Position, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
-import { ArrowsClockwise, CheckCircle, CircleNotch, Code, DotsThree, FloppyDisk, Globe, HardDrives, Info, Laptop, LinkSimple, LockKey, PencilSimple, Plus, ShieldCheck, Trash, X } from "@phosphor-icons/react";
+import {
+  IconCircleCheck, IconCode, IconDeviceFloppy, IconDeviceLaptop, IconDots, IconInfoCircle,
+  IconLink, IconLoader2, IconLock, IconPencil, IconPlus, IconRefresh, IconServer,
+  IconShieldCheck, IconTrash, IconWorld, IconX,
+} from "@tabler/icons-react";
 
 const empty = { subscriptions: [], customs: [], links: [] };
 const demo = {
@@ -55,7 +59,7 @@ function ModuleNode({ data }) {
   const selected = data.choices?.find((choice) => choice.name === data.selected);
   return <div className={"module-card " + (isVpn ? "module-vpn" : "module-exit")}>
     <Handle type="target" position={Position.Left} className="module-handle" aria-label="上游连接点" />
-    <span className={"module-icon " + (isVpn ? "vpn" : "exit")}>{isVpn ? <ShieldCheck size={27} weight="bold" /> : <HardDrives size={27} weight="fill" />}</span>
+    <span className={"module-icon " + (isVpn ? "vpn" : "exit")}>{isVpn ? <IconShieldCheck size={26} stroke={2} /> : <IconServer size={26} stroke={1.9} />}</span>
     <div className="module-content" title={data.name}>
       {isVpn ? <>
         {selected?.region && <span className={"fi fi-" + selected.region + " module-flag"} role="img" aria-label="根据配置节点名称识别的地区旗帜" />}
@@ -67,16 +71,16 @@ function ModuleNode({ data }) {
         {data.protocol && <span className="module-proto" title="节点协议">{data.protocol.toUpperCase()}</span>}
       </>}
     </div>
-      <details className="module-menu nodrag"><summary className="module-action" aria-label={"管理 " + data.name} title="管理节点"><DotsThree size={19} weight="bold" /></summary>
+      <details className="module-menu nodrag"><summary className="module-action" aria-label={"管理 " + data.name} title="管理节点"><IconDots size={19} stroke={2} /></summary>
         <div className="module-menu-popover">
           <label className="module-next">下游
             <select aria-label={data.name + " 的下游"} value={data.next || ""} onChange={(event) => data.onLink(data.id, event.target.value)} className="nodrag nowheel">
               <option value="">未连接</option>{data.targets.map((target) => <option key={target.id} value={target.id}>{target.name}</option>)}
             </select>
           </label>
-          <button aria-label={"编辑 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onEdit(data); }}><PencilSimple size={15} /> 编辑</button>
-          {isVpn && <button aria-label={"更新订阅 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onRefresh(data.id); }}><ArrowsClockwise size={15} /> 更新订阅</button>}
-          <button className="danger" aria-label={"删除 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onRemove(data.id, data.name); }}><Trash size={15} /> 删除</button>
+          <button aria-label={"编辑 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onEdit(data); }}><IconPencil size={15} stroke={1.85} /> 编辑</button>
+          {isVpn && <button aria-label={"更新订阅 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onRefresh(data.id); }}><IconRefresh size={15} stroke={1.85} /> 更新订阅</button>}
+          <button className="danger" aria-label={"删除 " + data.name} onClick={(event) => { event.currentTarget.closest("details").open = false; data.onRemove(data.id, data.name); }}><IconTrash size={15} stroke={1.85} /> 删除</button>
         </div>
       </details>
     <Handle type="source" position={Position.Right} className="module-handle" aria-label="下游连接点" />
@@ -84,7 +88,7 @@ function ModuleNode({ data }) {
 }
 function EndpointNode({ data }) {
   return <div className={"canvas-endpoint " + data.kind} title={data.kind === "local" ? "本机" : data.ip ? "探测到的出口 IP：" + data.ip : "出口 IP 尚未探测"}>
-    {data.kind === "local" ? <><Laptop size={25} weight="bold" /><strong>本机</strong></> : <Globe size={28} />}
+    {data.kind === "local" ? <><IconDeviceLaptop size={25} stroke={1.9} /><strong>本机</strong></> : <IconWorld size={27} stroke={1.8} />}
     <Handle type={data.kind === "local" ? "source" : "target"} position={data.kind === "local" ? Position.Right : Position.Left} className="endpoint-handle" isConnectable={false} />
   </div>;
 }
@@ -97,7 +101,7 @@ function CurrentNode({ data }) {
     : data.name + " · Clash Verge 运行配置中的" + (isExit ? "静态出口候选" : "节点");
   return <div className={"module-card current-node " + (isExit ? "module-exit" : "module-vpn")} title={title}>
     <Handle type="target" position={Position.Left} className="endpoint-handle" isConnectable={false} />
-    <span className={"module-icon " + (isExit ? "exit" : "vpn")}>{isExit ? <HardDrives size={27} weight="fill" /> : <ShieldCheck size={27} weight="bold" />}</span>
+    <span className={"module-icon " + (isExit ? "exit" : "vpn")}>{isExit ? <IconServer size={26} stroke={1.9} /> : <IconShieldCheck size={26} stroke={2} />}</span>
     <div className="module-content">
       {data.region && <span className={"fi fi-" + data.region + " module-flag"} role="img" aria-label="根据配置节点名称识别的地区旗帜" />}
       <strong>{data.selectedName || data.name}</strong>
@@ -164,7 +168,7 @@ function Dialog({ title, children, close, busy }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [close, busy]);
   return <div className="canvas-dialog-backdrop"><section className="canvas-dialog" role="dialog" aria-modal="true" aria-label={title}>
-    <header><h2>{title}</h2><button className="icon-button" onClick={close} disabled={busy} aria-label="关闭"><X size={18} /></button></header>
+    <header><h2>{title}</h2><button className="icon-button" onClick={close} disabled={busy} aria-label="关闭"><IconX size={18} stroke={1.8} /></button></header>
     {children}
   </section></div>;
 }
@@ -339,24 +343,24 @@ export default function CanvasEditor({ native, snapshot, reloadSnapshot, onAppli
 
   return <div className="canvas-editor">
     <div className="canvas-toolbar">
-      <div className="canvas-tab"><LinkSimple size={19} /> 链路画布</div>
-      <button className="canvas-tool" disabled={busy} onClick={() => { setViewMode("draft"); setError(""); setForm({ kind: "vpn", name: "", url: "" }); }}><Plus size={16} /> 订阅</button>
-      <button className="canvas-tool" disabled={busy} onClick={() => { setViewMode("draft"); setError(""); setForm({ kind: "custom", name: "", mode: "uri", config: "", server: "", port: "", username: "", password: "" }); }}><Plus size={16} /> 节点</button>
-      <button className="canvas-tool" disabled={busy || showingCurrent || !dirty} onClick={saveLayout} title={dirty ? "有未保存的更改" : "画布已保存"}><FloppyDisk size={16} /> 保存{dirty && <span className="unsaved-dot" aria-label="有未保存更改" />}</button>
-      {lastApplied && <button className="canvas-tool canvas-last" disabled={busy} onClick={() => setResult(lastApplied)} title="上次检测" aria-label="上次检测"><Globe size={17} /></button>}
+      <div className="canvas-tab"><IconLink size={19} stroke={1.85} /> 链路画布</div>
+      <button className="canvas-tool" disabled={busy} onClick={() => { setViewMode("draft"); setError(""); setForm({ kind: "vpn", name: "", url: "" }); }}><IconPlus size={16} stroke={1.9} /> 订阅</button>
+      <button className="canvas-tool" disabled={busy} onClick={() => { setViewMode("draft"); setError(""); setForm({ kind: "custom", name: "", mode: "uri", config: "", server: "", port: "", username: "", password: "" }); }}><IconPlus size={16} stroke={1.9} /> 节点</button>
+      <button className="canvas-tool" disabled={busy || showingCurrent || !dirty} onClick={saveLayout} title={dirty ? "有未保存的更改" : "画布已保存"}><IconDeviceFloppy size={16} stroke={1.85} /> 保存{dirty && <span className="unsaved-dot" aria-label="有未保存更改" />}</button>
+      {lastApplied && <button className="canvas-tool canvas-last" disabled={busy} onClick={() => setResult(lastApplied)} title="上次检测" aria-label="上次检测"><IconWorld size={17} stroke={1.85} /></button>}
       <div className="canvas-toolbar-spacer" />
       {!native && <span className="preview-label">示意</span>}
-      <button className="primary-button canvas-generate" onClick={prepare} disabled={busy || showingCurrent || !nodes.length}>{busy ? <><CircleNotch size={17} className="spin" /> 处理中…</> : <><Code size={17} /> 生成配置</>}</button>
+      <button className="primary-button canvas-generate" onClick={prepare} disabled={busy || showingCurrent || !nodes.length}>{busy ? <><IconLoader2 size={17} stroke={2} className="spin" /> 处理中…</> : <><IconCode size={17} stroke={1.9} /> 生成配置</>}</button>
     </div>
-    {(error || message) && !form && !plan && !result && <div className={"canvas-banner " + (error ? "error" : "")} role="status"><Info size={15} />{error || message}</div>}
+    {(error || message) && !form && !plan && !result && <div className={"canvas-banner " + (error ? "error" : "")} role="status"><IconInfoCircle size={15} stroke={1.85} />{error || message}</div>}
     <div className={"canvas-body " + (busy ? "busy" : "")} inert={busy ? true : undefined}>
       <div className="canvas-view-switch" role="group" aria-label="画布内容">
         <button className={showingCurrent ? "selected" : ""} aria-pressed={showingCurrent} disabled={!current.nodes.length} title="Clash Verge 运行配置，只读；策略组的当前选中项可能未知" onClick={() => setViewMode("current")}>当前链路</button>
         <button className={!showingCurrent ? "selected" : ""} aria-pressed={!showingCurrent} onClick={() => setViewMode("draft")}>编辑画布</button>
-        <button className="canvas-reload" onClick={reloadCurrent} aria-label="重新读取当前链路" title="重新读取 Clash Verge 运行配置"><ArrowsClockwise size={15} /></button>
+        <button className="canvas-reload" onClick={reloadCurrent} aria-label="重新读取当前链路" title="重新读取 Clash Verge 运行配置"><IconRefresh size={15} stroke={1.85} /></button>
         {showingCurrent && <span title={!snapshot.systemProxyEnabled ? "系统代理未开启；TUN 等其他代理方式是否生效未知" : !snapshot.systemProxyMatches ? "Windows 系统代理未指向 Clash Verge；这里显示的是 Verge 运行配置" : "配置中识别的链路仅供查看，策略组实际选中项未确认"}>{!snapshot.systemProxyEnabled ? "系统代理未开启" : !snapshot.systemProxyMatches ? "系统代理未指向" : "只读"}</span>}
       </div>
-      {!showingCurrent && !nodes.length && <div className="canvas-empty"><span><LinkSimple size={25} /></span><strong>添加订阅或节点</strong><p>拖动连接点连成链，末端即为出口</p></div>}
+      {!showingCurrent && !nodes.length && <div className="canvas-empty"><span><IconLink size={25} stroke={1.8} /></span><strong>添加订阅或节点</strong><p>拖动连接点连成链，末端即为出口</p></div>}
       <ReactFlow nodes={showingCurrent ? current.nodes : [...decorated, ...endpoints.nodes]} edges={showingCurrent ? current.edges : [...edges, ...endpoints.edges]} nodeTypes={nodeTypes} onNodesChange={(changes) => { if (showingCurrent) return; const actual = changes.filter((change) => !(change.id || change.item?.id || "").startsWith("__hopway_")); onNodesChange(actual); if (actual.some((change) => change.type === "position" && change.dragging)) setViewMode("draft"); if (actual.some((change) => change.type === "position" && change.dragging === false)) { setDirty(true); setMessage(""); } }}
         onEdgesChange={(changes) => { if (!showingCurrent) onEdgesChange(changes.filter((change) => !(change.id || change.item?.id || "").startsWith("__hopway_"))); }} onConnect={(connection) => { if (!showingCurrent) connect(connection.source, connection.target); }} onEdgeDoubleClick={(_, edge) => { if (!showingCurrent && !edge.id.startsWith("__hopway_")) { setEdges((old) => old.filter((item) => item.id !== edge.id)); setDirty(true); } }}
         onInit={setFlow} nodesDraggable={!busy && !showingCurrent} nodesConnectable={!busy && !showingCurrent} elementsSelectable={!busy && !showingCurrent} deleteKeyCode={null} minZoom={0.4} maxZoom={1.4} fitView fitViewOptions={{ padding: 0.18, maxZoom: 1.05 }} proOptions={{ hideAttribution: true }}>
@@ -379,29 +383,29 @@ export default function CanvasEditor({ native, snapshot, reloadSnapshot, onAppli
             <label>密码<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder={form.id ? "已保存，留空不修改" : "可留空"} autoComplete="new-password" /></label>
           </div>}
         </>}
-        <div className="canvas-form-note"><LockKey size={15} /> {native ? "本机账户加密保存" : "示意模式：不会下载或保存"}</div>
-        {error && <div className="editor-error" role="alert"><Info size={16} />{error}</div>}
+        <div className="canvas-form-note"><IconLock size={15} stroke={1.85} /> {native ? "本机账户加密保存" : "示意模式：不会下载或保存"}</div>
+        {error && <div className="editor-error" role="alert"><IconInfoCircle size={16} stroke={1.85} />{error}</div>}
         <footer><button type="button" className="secondary-button" disabled={busy} onClick={() => setForm(null)}>取消</button><button className="primary-button" disabled={busy}>{busy ? "处理中…" : form.kind === "vpn" && (!form.id || form.url.trim()) ? "保存并获取节点" : "保存节点"}</button></footer>
       </form>
     </Dialog>}
     {plan && <Dialog title="确认配置" close={cancelPlan} busy={busy}>
       <div className="canvas-review">
-        <div className="verified-line"><CheckCircle size={20} /> {native ? "已通过 mihomo 配置校验" : "预览示意，未执行内核校验"}</div>
+        <div className="verified-line"><IconCircleCheck size={20} stroke={1.9} /> {native ? "已通过 mihomo 配置校验" : "预览示意，未执行内核校验"}</div>
         <div className="review-route">{plan.route.map((part, index) => <span className="review-stop" key={index}>{index > 0 && <span>→</span>}{part}</span>)}</div>
         <div className="review-row"><span>写入目标</span><strong>Clash Verge</strong></div>
         <div className="review-row"><span>出口节点</span><strong>{plan.exitNode}</strong></div>
-        <details className="script-preview"><summary><Code size={15} /> 查看配置脚本（敏感内容已隐藏）</summary><pre>{plan.scriptPreview}</pre></details>
-        {plan.warnings.map((warning) => <div className="review-warning" key={warning}><Info size={16} />{warning}</div>)}
+        <details className="script-preview"><summary><IconCode size={15} stroke={1.85} /> 查看配置脚本（敏感内容已隐藏）</summary><pre>{plan.scriptPreview}</pre></details>
+        {plan.warnings.map((warning) => <div className="review-warning" key={warning}><IconInfoCircle size={16} stroke={1.85} />{warning}</div>)}
       </div>
       <footer className="dialog-footer"><button className="secondary-button" onClick={cancelPlan} disabled={busy}>返回修改</button><button className="primary-button" onClick={apply} disabled={busy || !native}>{busy ? "写入并校验出口…" : native ? "一键配置并校验" : "仅桌面程序可配置"}</button></footer>
     </Dialog>}
     {result && <Dialog title="配置已写入" close={() => setResult(null)} busy={busy}>
       <div className="canvas-result">
-        <div className={"probe-status " + (result.probe?.state || "failed")}><Globe size={21} /><div><strong>{result.probe?.message || "出口未校验"}</strong>{result.probe?.ip && <span>出口 IP：{result.probe.ip}</span>}</div></div>
+        <div className={"probe-status " + (result.probe?.state || "failed")}><IconWorld size={21} stroke={1.85} /><div><strong>{result.probe?.message || "出口未校验"}</strong>{result.probe?.ip && <span>出口 IP：{result.probe.ip}</span>}</div></div>
         <div className={"live-status " + (result.activation?.state || "waiting")}><span className="connection-dot" />{result.nextStep}</div>
         {result.activation?.state !== "ok" && <p>在“{result.group || "HopWay"}”组中选择 <strong>{result.exitNode}</strong>。</p>}
         <div className={"live-status " + (live?.state || "waiting")}><span className="connection-dot" />{live?.message || "等待客户端确认链路"}{live?.ip ? " · " + live.ip : ""}</div>
-        <button className="text-button" onClick={onRetry}><ArrowsClockwise size={15} /> 重新校验客户端</button>
+        <button className="text-button" onClick={onRetry}><IconRefresh size={15} stroke={1.85} /> 重新校验客户端</button>
       </div>
       <footer className="dialog-footer"><button className="primary-button" onClick={() => setResult(null)}>完成</button></footer>
     </Dialog>}
