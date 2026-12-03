@@ -110,6 +110,9 @@ pub struct HopWayConfig {
     pub fallback_enabled: bool,
     #[serde(default)]
     pub fallback_pool: Vec<String>,
+    /// Relays whose exit-leg probe recently succeeded, most-recent first; auto-rotation prefers these.
+    #[serde(default)]
+    pub relay_good: Vec<String>,
 
     // Hop 2: Exit pool (custom static ISP nodes + optional exit subscriptions)
     #[serde(default)]
@@ -244,6 +247,7 @@ impl Default for HopWayConfig {
             active_relay: None,
             fallback_enabled: true,
             fallback_pool: Vec::new(),
+            relay_good: Vec::new(),
             exit_subscriptions: Vec::new(),
             exit_customs: Vec::new(),
             active_exit_ref: None,
