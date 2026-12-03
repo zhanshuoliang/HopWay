@@ -73,6 +73,8 @@ struct GateInner {
     observed_ip: Option<String>,
     observed_country: Option<String>,
     recovery_hits: u8,
+    /// Consecutive probe timeouts while not yet tripped; 2 = trip (IP drift trips instantly).
+    timeout_streak: u8,
     last_checked_at: Option<u64>,
     trip_reason: Option<String>,
     params: WatchdogParams,
@@ -102,6 +104,7 @@ impl Gatekeeper {
                 observed_ip: None,
                 observed_country: None,
                 recovery_hits: 0,
+                timeout_streak: 0,
                 last_checked_at: None,
                 trip_reason: Some("等待启动内置 Mihomo 内核".into()),
                 params: WatchdogParams {
@@ -269,6 +272,7 @@ impl Gatekeeper {
         match (probed_ip, expected) {
             (Some(actual), Some(exp)) if actual == exp => {
                 g.observed_ip = Some(actual.to_string());
+                g.timeout_streak = 0;
                 if prev_state == "tripped" || prev_state == "recovering" {
                     g.recovery_hits = g.recovery_hits.saturating_add(1);
                     if g.recovery_hits >= threshold {
@@ -296,6 +300,7 @@ impl Gatekeeper {
             (Some(actual), None) => {
                 // Exit uses a domain without manual IP pin: verify proxy is reachable and report IP
                 g.observed_ip = Some(actual.to_string());
+                g.timeout_streak = 0;
                 g.state = "open".into();
                 g.recovery_hits = threshold;
                 g.trip_reason = None;
@@ -309,6 +314,7 @@ impl Gatekeeper {
                 g.observed_ip = Some(actual.to_string());
                 g.state = "tripped".into();
                 g.recovery_hits = 0;
+                g.timeout_streak = 0;
                 g.trip_reason = Some(format!("出口 IP 波动：{actual} ≠ 锁定 IP {exp}，已强制熔断拦截"));
                 let active = self.active_conns.load(Ordering::Relaxed);
                 drop(g);
@@ -317,15 +323,33 @@ impl Gatekeeper {
             }
             (None, _) => {
                 g.observed_ip = None;
+                if prev_state == "tripped" || prev_state == "recovering" {
+                    // Already fail-closed: a failed probe only resets the recovery streak.
+                    g.state = "tripped".into();
+                    g.recovery_hits = 0;
+                    g.timeout_streak = 0;
+                    g.trip_reason = Some("出口探测超时或链路中断，已强制熔断拦截（绝不放行直连）".into());
+                    drop(g);
+                    self.kill_all_tunnels();
+                    return;
+                }
+                // A timeout is not a leak (egress is unreachable, nothing wrong escapes):
+                // tolerate one flaky probe, trip on two consecutive timeouts.
+                g.timeout_streak = g.timeout_streak.saturating_add(1);
+                if g.timeout_streak < 2 {
+                    let hits = g.timeout_streak;
+                    drop(g);
+                    self.push_log("warn", format!("出口探测超时 ({hits}/2)：连续再次超时才熔断（IP 漂移仍立即熔断）"));
+                    return;
+                }
                 g.state = "tripped".into();
                 g.recovery_hits = 0;
+                g.timeout_streak = 0;
                 g.trip_reason = Some("出口探测超时或链路中断，已强制熔断拦截（绝不放行直连）".into());
                 let active = self.active_conns.load(Ordering::Relaxed);
                 drop(g);
                 self.kill_all_tunnels();
-                if prev_state == "open" || prev_state == "verifying" {
-                    self.push_log("err", format!("🚨 出口探测失败，门卫已熔断并切断 {active} 条连接"));
-                }
+                self.push_log("err", format!("🚨 出口探测连续超时，门卫已熔断并切断 {active} 条连接"));
             }
         }
     }
@@ -551,6 +575,8 @@ mod tests {
             assert_eq!(&bytes, b"reply");
 
             gate.apply_probe_outcome(None);
+            assert!(gate.is_open(), "a single flaky timeout must not trip the gate");
+            gate.apply_probe_outcome(None);
             assert_eq!(client.read(&mut bytes).await.unwrap(), 0);
             assert_eq!(peer.read(&mut bytes).await.unwrap(), 0);
         }).await.expect("gate must close both sides of the tunnel");
@@ -591,5 +617,39 @@ mod tests {
         gate.apply_probe_outcome(Some((pinned, Some("jp".into()))));
         assert!(gate.is_open());
         assert_eq!(gate.snapshot().state, "open");
+    }
+
+    #[test]
+    fn timeout_trips_only_after_two_consecutive_failures_and_success_resets_streak() {
+        let gate = Gatekeeper::new(17899, 17891);
+        let pinned: IpAddr = "203.0.113.10".parse().unwrap();
+        gate.update_params(WatchdogParams {
+            cage_port: 17899,
+            upstream_port: 17891,
+            pinned_ip: Some(pinned),
+            probe_interval_secs: 15,
+            recovery_threshold: 2,
+            core_running: true,
+            has_exit: true,
+        });
+        gate.apply_probe_outcome(Some((pinned, None)));
+        assert!(gate.is_open());
+
+        // One timeout tolerated; a success in between resets the streak.
+        gate.apply_probe_outcome(None);
+        assert!(gate.is_open());
+        gate.apply_probe_outcome(Some((pinned, None)));
+        gate.apply_probe_outcome(None);
+        assert!(gate.is_open());
+        // Second consecutive timeout trips.
+        gate.apply_probe_outcome(None);
+        assert_eq!(gate.snapshot().state, "tripped");
+
+        // Recover, then verify IP drift still trips instantly with an empty streak.
+        gate.apply_probe_outcome(Some((pinned, None)));
+        gate.apply_probe_outcome(Some((pinned, None)));
+        assert!(gate.is_open());
+        gate.apply_probe_outcome(Some(("198.51.100.44".parse().unwrap(), None)));
+        assert_eq!(gate.snapshot().state, "tripped");
     }
 }

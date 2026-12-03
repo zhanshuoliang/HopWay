@@ -34,6 +34,23 @@ struct RuntimeState {
     sysproxy: sysproxy::SystemProxyGuard,
     launched_cage_apps: Mutex<Vec<launcher::TrackedCagedProcess>>,
     exit_cleaned: AtomicBool,
+    relay_failover: Mutex<RelayFailoverState>,
+}
+
+/// Tracks exit-leg auto failover: static ISP exits (LinkStatic etc.) silently drop some airport
+/// egress ranges, so a relay that passes general health checks can still black-hole the exit
+/// chain. Recently-failed relays get a cooldown so rotation explores new lines instead of
+/// oscillating between two dead ends.
+struct RelayFailoverState {
+    last_rotate: Option<std::time::Instant>,
+    rotating: bool,
+    failed: Vec<(String, std::time::Instant)>,
+}
+
+impl Default for RelayFailoverState {
+    fn default() -> Self {
+        Self { last_rotate: None, rotating: false, failed: Vec::new() }
+    }
 }
 
 struct TrayHandles(Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>);
@@ -149,6 +166,117 @@ fn sync_watchdog(state: &RuntimeState, cfg: &store::HopWayConfig) {
         core_running: state.mihomo.is_running(),
         has_exit: cfg.resolve_active_exit().is_some(),
     });
+}
+
+/// React to watchdog snapshots: on a *link-dead* trip (probe timeout, not IP drift / drill)
+/// rotate the active relay so the exit chain gets a source IP range the static exit accepts.
+/// On a clean `open` the cooldown list is cleared and the surviving relay stays persisted as
+/// the last-known-good line for the next cold start.
+fn on_gate_snapshot(app: &tauri::AppHandle, snap: &gatekeeper::GatekeeperSnapshot) {
+    let Some(st) = app.try_state::<RuntimeState>() else { return };
+    if snap.state == "open" {
+        st.relay_failover.lock().unwrap().failed.clear();
+        // Remember the surviving relay as proven-good so the next rotation prefers it.
+        if let Ok(path) = config_file(app) {
+            let mut cfg = st.config.lock().unwrap();
+            if let Some(cur) = cfg.active_relay.clone() {
+                if cfg.relay_good.first() != Some(&cur) {
+                    cfg.relay_good.retain(|n| n != &cur);
+                    cfg.relay_good.insert(0, cur);
+                    cfg.relay_good.truncate(8);
+                    let _ = store::save(&path, &cfg);
+                }
+            }
+        }
+        return;
+    }
+    if snap.state != "tripped" {
+        return;
+    }
+    let reason = snap.trip_reason.as_deref().unwrap_or("");
+    if !reason.contains("链路中断") {
+        return; // IP drift or drill: relay selection is not the problem
+    }
+    let now = std::time::Instant::now();
+    {
+        let mut fo = st.relay_failover.lock().unwrap();
+        if fo.rotating {
+            return;
+        }
+        if let Some(t) = fo.last_rotate {
+            if now.duration_since(t) < std::time::Duration::from_secs(25) {
+                return;
+            }
+        }
+        fo.rotating = true;
+        fo.last_rotate = Some(now);
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(st) = app2.try_state::<RuntimeState>() else { return };
+        let result = rotate_relay_once(&app2, &st).await;
+        st.relay_failover.lock().unwrap().rotating = false;
+        if let Err(e) = result {
+            st.gatekeeper.push_log("warn", format!("出口链路自动换线失败：{e}"));
+        }
+    });
+}
+
+async fn rotate_relay_once(app: &tauri::AppHandle, st: &RuntimeState) -> Result<(), String> {
+    let path = config_file(app)?;
+    let (candidates, current, fallback_enabled) = {
+        let cfg = st.config.lock().unwrap();
+        let names: Vec<String> = cfg.collect_relay_proxies().into_iter().map(|(n, _, _)| n).collect();
+        (names, cfg.active_relay.clone(), cfg.fallback_enabled)
+    };
+    if candidates.is_empty() {
+        return Err("没有可用中转节点，无法自动换线".into());
+    }
+    let now = std::time::Instant::now();
+    let pick = {
+        let mut fo = st.relay_failover.lock().unwrap();
+        fo.failed.retain(|(_, t)| now.duration_since(*t) < std::time::Duration::from_secs(600));
+        let failed: HashSet<String> = fo.failed.iter().map(|(n, _)| n.clone()).collect();
+        let starred: Vec<String> = {
+            let cfg = st.config.lock().unwrap();
+            cfg.fallback_pool.iter().filter(|n| candidates.contains(n)).cloned().collect()
+        };
+        let good: Vec<String> = {
+            let cfg = st.config.lock().unwrap();
+            cfg.relay_good.iter().filter(|n| candidates.contains(n)).cloned().collect()
+        };
+        let mut ordered = starred;
+        for n in good.iter().chain(candidates.iter()) {
+            if !ordered.contains(n) {
+                ordered.push(n.clone());
+            }
+        }
+        let mut pick = ordered.iter().find(|n| Some((*n).clone()) != current && !failed.contains(*n)).cloned();
+        if pick.is_none() {
+            // Every line already failed recently: forget the cooldown and keep exploring.
+            fo.failed.clear();
+            pick = ordered.into_iter().find(|n| Some(n.clone()) != current);
+        }
+        let Some(pick) = pick else { return Err("所有中转均已尝试失败".into()) };
+        if let Some(cur) = &current {
+            fo.failed.push((cur.clone(), now));
+        }
+        pick
+    };
+    {
+        let mut cfg = st.config.lock().unwrap();
+        cfg.active_relay = Some(pick.clone());
+        store::save(&path, &cfg)?;
+    }
+    st.mihomo.hot_swap_relay(&pick, false).await?;
+    if fallback_enabled {
+        let _ = st.mihomo.set_fallback_mode(false).await;
+    }
+    let attempts = st.relay_failover.lock().unwrap().failed.len();
+    st.gatekeeper.push_log("info", format!("出口链路中断，自动换线 → {pick}（累计尝试 {attempts} 条，正在复检）"));
+    st.gatekeeper.trigger_probe();
+    emit_overview(app, st);
+    Ok(())
 }
 
 fn update_tray(app: &tauri::AppHandle, cfg: &store::HopWayConfig, gate: &gatekeeper::GatekeeperSnapshot) {
@@ -1409,6 +1537,7 @@ fn main() {
                 sysproxy: sysproxy::SystemProxyGuard::default(),
                 launched_cage_apps: Mutex::new(Vec::new()),
                 exit_cleaned: AtomicBool::new(false),
+                relay_failover: Mutex::new(RelayFailoverState::default()),
             };
             sync_watchdog(&runtime, &initial_cfg);
             app.manage(runtime);
@@ -1428,6 +1557,7 @@ fn main() {
                         let cfg = st.config.lock().unwrap().clone();
                         update_tray(&app_handle, &cfg, &snap);
                     }
+                    on_gate_snapshot(&app_handle, &snap);
                 });
 
                 // Auto-start built-in Mihomo if user enabled auto-start, configured nodes, and core binary exists

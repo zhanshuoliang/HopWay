@@ -479,14 +479,21 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
     );
     groups.push(Value::Mapping(g_static));
 
-    // Daily Proxy Group (only used by daily :7897 port)
+    // Daily Proxy Group (only used by daily :7897 port).
+    // `fallback` instead of `select`: a dead exit chain (e.g. LinkStatic silently dropping the
+    // current airport egress range, or an empty relay pool at bootstrap) must auto-degrade to
+    // relay-only and finally DIRECT, never black-hole the whole machine / TUN-hijacked fetches.
+    // Net Cage stays fail-closed because IN-PORT rules pin it to GROUP_STATIC above.
     let mut daily_members = Vec::new();
     if has_exit { daily_members.push(vs(GROUP_STATIC)); }
     if !relay_names.is_empty() { daily_members.push(vs(GROUP_RELAY)); }
     daily_members.push(vs("DIRECT"));
     let mut g_daily = Mapping::new();
     g_daily.insert(k("name"), vs(GROUP_DAILY));
-    g_daily.insert(k("type"), vs("select"));
+    g_daily.insert(k("type"), vs("fallback"));
+    g_daily.insert(k("url"), vs("https://www.gstatic.com/generate_204"));
+    g_daily.insert(k("interval"), Value::Number(60u64.into()));
+    g_daily.insert(k("timeout"), Value::Number(3000u64.into()));
     g_daily.insert(k("proxies"), Value::Sequence(daily_members));
     groups.push(Value::Mapping(g_daily));
 
@@ -1114,6 +1121,44 @@ mod tests {
             .iter().filter_map(Value::as_str).collect();
         assert_eq!(members, vec![EXIT_NODE_NAME]);
         assert!(!members.contains(&"DIRECT"));
+    }
+
+    #[test]
+    fn daily_group_falls_back_to_relay_then_direct_while_cage_stays_pinned() {
+        let mut cfg = HopWayConfig::default();
+        cfg.upsert_custom_proxy(&CustomProxyInput {
+            id: None, hop: "exit".into(), name: "LinkStatic".into(),
+            raw_config: "203.0.113.10:10808:user:pass".into(),
+            protocol: String::new(), server: String::new(), port: None, username: String::new(), password: String::new(),
+        }).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Empty relay pool (bootstrap / after deleting the last subscription): daily must still
+        // offer DIRECT so TUN-hijacked "direct" subscription fetches are not black-holed.
+        let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let groups = doc.get("proxy-groups").unwrap().as_sequence().unwrap();
+        let daily = groups.iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_DAILY)).unwrap();
+        assert_eq!(daily.get("type").and_then(Value::as_str), Some("fallback"));
+        let members: Vec<&str> = daily.get("proxies").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        assert_eq!(members, vec![GROUP_STATIC, "DIRECT"]);
+        let static_group = groups.iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_STATIC)).unwrap();
+        assert_eq!(static_group.get("type").and_then(Value::as_str), Some("select"));
+
+        // With relays present the degradation order is exit-chain -> relay-only -> DIRECT.
+        cfg.upsert_subscription_ex(
+            "relay", None, "test-sub".into(), String::new(),
+            vec![serde_yaml::from_str::<Value>("name: relay-a\ntype: socks5\nserver: 192.0.2.1\nport: 1080\n").unwrap()],
+            Some("text".into()), None, None, None, None,
+        ).unwrap();
+        let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let daily = doc.get("proxy-groups").unwrap().as_sequence().unwrap()
+            .iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_DAILY)).unwrap();
+        let members: Vec<&str> = daily.get("proxies").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        assert_eq!(members, vec![GROUP_STATIC, GROUP_RELAY, "DIRECT"]);
     }
 
     #[test]
