@@ -40,6 +40,8 @@ pub struct DetectedPaths {
     pub codex_desktop_exes: Vec<String>,
     pub devin_desktop_found: bool,
     pub devin_desktop_exes: Vec<String>,
+    pub orca_desktop_found: bool,
+    pub orca_desktop_exes: Vec<String>,
     pub app_icons: HashMap<String, String>,
     pub clean_browser_path: Option<String>,
     pub clean_browser_name: Option<String>,
@@ -246,6 +248,7 @@ pub fn detect_environment() -> DetectedPaths {
     let claude_exes = firewall::discover_claude_desktop_exes();
     let codex_exes = firewall::discover_codex_exes();
     let devin_exes = firewall::discover_devin_exes();
+    let orca_exes = firewall::discover_orca_exes();
     let browser = find_browser_binary();
 
     let pick_main = |exes: &[PathBuf], preferred: &[&str]| -> Option<PathBuf> {
@@ -264,6 +267,7 @@ pub fn detect_environment() -> DetectedPaths {
         ("claude-desktop", pick_main(&claude_exes, &["claude.exe", "Claude"])),
         ("codex-desktop", pick_main(&codex_exes, &["Codex.exe", "Codex", "ChatGPT.exe", "ChatGPT"])),
         ("devin-desktop", pick_main(&devin_exes, &["Devin.exe", "Devin"])),
+        ("orca-desktop", pick_main(&orca_exes, &["Orca.exe", "Orca", "orca.exe", "orca"])),
     ]);
 
     DetectedPaths {
@@ -275,6 +279,8 @@ pub fn detect_environment() -> DetectedPaths {
         codex_desktop_exes: codex_exes.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         devin_desktop_found: !devin_exes.is_empty(),
         devin_desktop_exes: devin_exes.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        orca_desktop_found: !orca_exes.is_empty(),
+        orca_desktop_exes: orca_exes.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         app_icons,
         clean_browser_path: browser.as_ref().map(|(_, p)| p.to_string_lossy().into_owned()),
         clean_browser_name: browser.as_ref().map(|(n, _)| n.clone()),
@@ -363,6 +369,21 @@ pub(crate) fn resolve_launch_exe(app: &CagedAppConfig) -> Result<PathBuf, String
                 return Ok(first.clone());
             }
             Err("未检测到 Devin 安装路径，请确认已安装或点击编辑手动指定路径".into())
+        }
+        "orca_desktop" => {
+            if !app.exe_path.trim().is_empty() {
+                if let Some(manual) = resolve_bundle_or_file(firewall::expand_windows_env(&app.exe_path)) {
+                    return Ok(manual);
+                }
+            }
+            let exes = firewall::discover_orca_exes();
+            if let Some(main_bin) = exes.iter().find(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.eq_ignore_ascii_case("Orca.exe") || s.eq_ignore_ascii_case("Orca")).unwrap_or(false)) {
+                return Ok(main_bin.clone());
+            }
+            if let Some(first) = exes.first() {
+                return Ok(first.clone());
+            }
+            Err("未检测到 Orca 安装路径，请确认已安装或点击编辑手动指定路径".into())
         }
         "clean_browser" => {
             if !app.exe_path.trim().is_empty() {
@@ -488,7 +509,7 @@ fn configure_proxy(cmd: &mut Command, app: &CagedAppConfig, cage_port: u16) {
 
     let is_chromium_based = matches!(
         app.kind.as_str(),
-        "antigravity" | "claude_desktop" | "codex_desktop" | "devin_desktop" | "clean_browser"
+        "antigravity" | "claude_desktop" | "codex_desktop" | "devin_desktop" | "orca_desktop" | "clean_browser"
     );
     if app.inject_chromium_flags || is_chromium_based {
         cmd.arg(format!("--proxy-server={http_proxy}"));

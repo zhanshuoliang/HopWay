@@ -184,6 +184,7 @@ impl Gatekeeper {
             let was_open = g.state == "open";
             g.state = "core_stopped".into();
             g.recovery_hits = 0;
+            g.timeout_streak = 0;
             g.trip_reason = Some("内置 Mihomo 未运行，门卫已暂停转发".into());
             drop(g);
             if was_open {
@@ -194,6 +195,8 @@ impl Gatekeeper {
         }
         if !g.params.has_exit {
             g.state = "unconfigured".into();
+            g.recovery_hits = 0;
+            g.timeout_streak = 0;
             g.trip_reason = Some("请先添加并启用静态出口节点（如 LinkStatic）".into());
             drop(g);
             self.kill_all_tunnels();
@@ -205,6 +208,7 @@ impl Gatekeeper {
             }
             g.state = "verifying".into();
             g.recovery_hits = 0;
+            g.timeout_streak = 0;
             g.trip_reason = Some("正在校验出口 IP 一致性...".into());
         }
         drop(g);
@@ -224,6 +228,7 @@ impl Gatekeeper {
             g.drill_tripped = true;
             g.state = "tripped".into();
             g.recovery_hits = 0;
+            g.timeout_streak = 0;
             g.trip_reason = Some("已触发熔断演练：正在阻断全部连接，等待连续验对自动恢复".into());
         }
         self.kill_all_tunnels();
@@ -372,10 +377,15 @@ pub fn probe_egress_ip(proxy_port: u16) -> Option<(IpAddr, Option<String>)> {
         ("https://api.ipify.org", false),
         ("https://ifconfig.me/ip", false),
     ];
+    let started = std::time::Instant::now();
     for (url, is_trace) in endpoints {
+        // Cap total probe wall-time (~8s) so a dead upstream tunnel fails fast instead of blocking 21s.
+        if started.elapsed() >= Duration::from_secs(7) {
+            break;
+        }
         let mut cmd = Command::new(&curl);
         cmd.args([
-            "-4", "--silent", "--fail", "--max-time", "7",
+            "-4", "--silent", "--fail", "--connect-timeout", "3", "--max-time", "4",
             "--proxy", &proxy,
             url,
         ])
@@ -498,14 +508,13 @@ where
 {
     tokio::spawn(async move {
         loop {
-            let (interval_secs, core_running, has_exit, upstream_port, state_now) = {
+            let (interval_secs, core_running, has_exit, upstream_port) = {
                 let g = gate.inner.lock().unwrap();
                 (
                     g.params.probe_interval_secs.clamp(5, 120),
                     g.params.core_running,
                     g.params.has_exit,
                     g.params.upstream_port,
-                    g.state.clone(),
                 )
             };
 
@@ -518,9 +527,21 @@ where
                 on_update(gate.snapshot());
             }
 
-            // Probe faster (every 3s) while verifying / recovering so auto-recovery feels snappy
-            let wait_secs = if matches!(state_now.as_str(), "verifying" | "recovering" | "tripped") && core_running && has_exit {
-                4
+            // Re-read post-probe state & pending timeout streak so:
+            // - 1st timeout re-verifies within 2s (fast real-outage detection while ignoring single glitches)
+            // - verifying / recovering / tripped probes every 3s for snappy auto-recovery & failover
+            let (post_state, post_streak, still_active) = {
+                let g = gate.inner.lock().unwrap();
+                (
+                    g.state.clone(),
+                    g.timeout_streak,
+                    g.params.core_running && g.params.has_exit,
+                )
+            };
+            let wait_secs = if still_active && post_streak > 0 {
+                2
+            } else if still_active && matches!(post_state.as_str(), "verifying" | "recovering" | "tripped") {
+                3
             } else {
                 interval_secs
             };

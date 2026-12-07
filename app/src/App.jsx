@@ -42,6 +42,7 @@ const DEMO_OVERVIEW = {
     ],
     activeRelay: "香港高速 03",
     fallbackEnabled: true,
+    autoRefreshOnFail: true,
     fallbackPool: ["香港高速 03", "香港 IPLC 05", "日本东京 01"],
     exitSubscriptions: [],
     exitNodes: [{ name: "Static-ISP-01", protocol: "socks5", region: "jp", sourceId: "enode-demo", sourceName: "静态/自定义出口", sourceKind: "custom", refKey: "custom:enode-demo", starred: false, hostHint: "203.0.113.10:••••" }],
@@ -70,6 +71,7 @@ const DEMO_OVERVIEW = {
       { id: "claude-desktop", name: "Claude Desktop", kind: "claude_desktop", exePath: "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
       { id: "codex-desktop", name: "Codex (OpenAI)", kind: "codex_desktop", exePath: "", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
       { id: "devin-desktop", name: "Devin", kind: "devin_desktop", exePath: "", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
+      { id: "orca-desktop", name: "Orca", kind: "orca_desktop", exePath: "", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
       { id: "clean-browser", name: "纯净检测浏览器", kind: "clean_browser", exePath: "", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
     ],
   },
@@ -87,6 +89,7 @@ const DEMO_OVERVIEW = {
     claudeDesktopFound: true, claudeDesktopExes: [],
     codexDesktopFound: true, codexDesktopExes: [],
     devinDesktopFound: true, devinDesktopExes: [],
+    orcaDesktopFound: true, orcaDesktopExes: [],
     appIcons: {},
     cleanBrowserPath: "msedge.exe", cleanBrowserName: "Microsoft Edge",
   },
@@ -127,6 +130,13 @@ function AiAppIcon({ kind, name, iconSrc, accent }) {
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <rect x="4" y="4" width="16" height="16" rx="4.5" fill={accent} fillOpacity="0.16" stroke={accent} strokeWidth="1.9" />
           <path d="M8.5 9.2L11.6 12L8.5 14.8M13 14.8H16" stroke={accent} strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "orca_desktop":
+      return (
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.2" fill={accent} fillOpacity="0.16" stroke={accent} strokeWidth="1.9" />
+          <path d="M7.8 13.5C9.2 9.4 13.2 8.2 16.4 10.5C14.1 11.1 12.6 12.7 12.2 15.2C10.5 15.1 8.9 14.5 7.8 13.5Z" fill={accent} />
         </svg>
       );
     default:
@@ -686,6 +696,7 @@ export function App() {
       { id: "claude-desktop", tag: "CL", label: "Claude" },
       { id: "codex-desktop", tag: "CX", label: "Codex" },
       { id: "devin-desktop", tag: "DV", label: "Devin" },
+      { id: "orca-desktop", tag: "OR", label: "Orca" },
     ].map((it) => ({
       ...it,
       lit: overview.launchedCageAppIds.includes(it.id),
@@ -1371,17 +1382,37 @@ export function App() {
 
               {proxyTab === "fallback" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                  <div className="fc-card">
+                  <div className="fc-card" style={{ gap: 16 }}>
                     <div className="fc-row-item">
                       <div>
                         <div className="fc-row-label">启用中转故障自动转移（Fallback）</div>
-                        <div className="fc-row-sub">当前中转节点超时或掉线时，自动切换至下方星标备选节点，第二跳静态出口 IP 保持不变。</div>
+                        <div className="fc-row-sub">当前中转节点超时或掉线时，自动切换至下方星标备选或历史可用节点，第二跳静态出口 IP 保持不变。</div>
                       </div>
                       <button
                         className={`fc-switch ${overview.store.fallbackEnabled ? "on" : ""}`}
                         onClick={() => native && runAction(() => invoke("update_settings", { patch: { fallbackEnabled: !overview.store.fallbackEnabled } }), !overview.store.fallbackEnabled ? "已开启中转故障自动转移" : "已切为手动固定中转")}
                       >
                         <span className="fc-switch-thumb">{overview.store.fallbackEnabled ? "✓" : ""}</span>
+                      </button>
+                    </div>
+
+                    <div style={{ borderTop: "1px solid var(--m3-outline-variant)", paddingTop: 14 }} className="fc-row-item">
+                      <div>
+                        <div className="fc-row-label">断连自动刷新订阅并测速优选</div>
+                        <div className="fc-row-sub">连续换线仍无法连通时，自动拉取最新远程订阅、并发测速全部节点，并切入延迟最低的可达线路（10 分钟冷却）。</div>
+                      </div>
+                      <button
+                        className={`fc-switch ${overview.store.autoRefreshOnFail ? "on" : ""}`}
+                        onClick={() => {
+                          const next = !overview.store.autoRefreshOnFail;
+                          if (!native) {
+                            setOverview((p) => ({ ...p, store: { ...p.store, autoRefreshOnFail: next } }));
+                            return;
+                          }
+                          void runAction(() => invoke("update_settings", { patch: { autoRefreshOnFail: next } }), next ? "已开启断连自动刷新订阅并测速优选" : "已关闭断连自动刷新订阅并测速优选");
+                        }}
+                      >
+                        <span className="fc-switch-thumb">{overview.store.autoRefreshOnFail ? "✓" : ""}</span>
                       </button>
                     </div>
                   </div>
@@ -1463,16 +1494,25 @@ export function App() {
                 exeCount: (overview.detected.devinDesktopExes || []).length,
                 checkUrl: null,
               },
+              orca_desktop: {
+                tag: "OR",
+                accent: "#0284c7",
+                subtitle: "Orca Multi-Agent & CLI Workspace",
+                desc: "自动查找 Orca 安装位置；从此处启动时，Orca 及内部拉起的全部 CLI（Claude Code / Codex / Node 等）均继承门卫代理。",
+                found: overview.detected.orcaDesktopFound,
+                exeCount: (overview.detected.orcaDesktopExes || []).length,
+                checkUrl: null,
+              },
             };
 
-            const aiOrder = ["antigravity", "claude_desktop", "codex_desktop", "devin_desktop"];
+            const aiOrder = ["antigravity", "claude_desktop", "codex_desktop", "devin_desktop", "orca_desktop"];
             const aiApps = aiOrder
               .map((kind) => overview.store.cagedApps.find((a) => a.kind === kind))
               .filter(Boolean)
               .concat(overview.store.cagedApps.filter((a) => a.kind === "ai_custom"));
             const blocked = !overview.core.running || overview.gate.state !== "open";
             const hasLegacyRules = firewallRules.some((rule) =>
-              /^HopWay-NetCage-(antigravity|claude-desktop|codex-desktop|devin-desktop)-((Ext|LoopTcp|LoopUdp)-[0-9]+|pf)$/.test(rule.name));
+              /^HopWay-NetCage-(antigravity|claude-desktop|codex-desktop|devin-desktop|orca-desktop)-((Ext|LoopTcp|LoopUdp)-[0-9]+|pf)$/.test(rule.name));
 
             return (
               <>
@@ -2227,6 +2267,27 @@ export function App() {
                     <option value={2}>连续 2 次</option>
                     <option value={3}>连续 3 次</option>
                   </select>
+                </div>
+
+                <div className="fc-list-tile">
+                  <div>
+                    <div className="fc-tile-title">断连自动刷新订阅并测速优选</div>
+                    <div className="fc-tile-sub">无法连接且轮换节点失败时，自动刷新远程订阅、并发测速并切入最低延迟节点</div>
+                  </div>
+                  <button
+                    className={`fc-switch ${overview.store.autoRefreshOnFail ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const next = !overview.store.autoRefreshOnFail;
+                      if (!native) {
+                        setOverview((p) => ({ ...p, store: { ...p.store, autoRefreshOnFail: next } }));
+                        return;
+                      }
+                      void runAction(() => invoke("update_settings", { patch: { autoRefreshOnFail: next } }), next ? "已开启断连自动刷新订阅并测速优选" : "已关闭断连自动刷新订阅并测速优选");
+                    }}
+                  >
+                    <span className="fc-switch-thumb">{overview.store.autoRefreshOnFail ? "✓" : ""}</span>
+                  </button>
                 </div>
               </div>
 
