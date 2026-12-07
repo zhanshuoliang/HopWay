@@ -414,6 +414,74 @@ pub fn discover_devin_exes() -> Vec<PathBuf> {
     }
 }
 
+/// Discover Orca AI agent workspace / CLI executables across custom drives and standard paths.
+pub fn discover_orca_exes() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut found = discover_windows_app_via_registry_or_shortcut("Orca", "Orca.exe");
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for rel in [
+                "Programs\\Orca\\Orca.exe",
+                "Programs\\orca\\Orca.exe",
+                "Programs\\orca\\orca.exe",
+                "Orca\\Orca.exe",
+                "orca\\Orca.exe",
+                "orca\\orca.exe",
+            ] {
+                let p = local.join(rel);
+                if p.is_file() {
+                    found.push(p);
+                }
+            }
+        }
+        if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+            for rel in ["Orca\\Orca.exe", "Orca\\orca.exe"] {
+                let p = pf.join(rel);
+                if p.is_file() {
+                    found.push(p);
+                }
+            }
+        }
+        if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            for rel in [
+                ".local\\bin\\orca.exe",
+                ".orca\\bin\\orca.exe",
+                ".orca\\orca.exe",
+                "scoop\\shims\\orca.exe",
+            ] {
+                let p = home.join(rel);
+                if p.is_file() {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+    #[cfg(not(windows))]
+    {
+        let mut found = discover_macos_app_bins(&[
+            ("Orca.app", &["Contents/MacOS/Orca", "Contents/MacOS/orca", "Contents/Resources/bin/orca"]),
+        ]);
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            for p in [
+                home.join(".local/bin/orca"),
+                home.join(".orca/bin/orca"),
+                PathBuf::from("/opt/homebrew/bin/orca"),
+                PathBuf::from("/usr/local/bin/orca"),
+            ] {
+                if p.is_file() {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+}
+
 /// Build the outbound block rules for an explicitly protected custom process.
 fn build_lock_script(
     app_id: &str,
@@ -817,7 +885,7 @@ mod tests {
         }
         let script = build_unlock_script(ids);
         assert!(script.contains("HopWay Net Cage"));
-        assert!(script.contains("^HopWay-NetCage-(antigravity|claude-desktop|codex-desktop|devin-desktop)-(Ext|LoopTcp|LoopUdp)-[0-9]+$"));
+        assert!(script.contains("^HopWay-NetCage-(antigravity|claude-desktop|codex-desktop|devin-desktop|orca-desktop)-(Ext|LoopTcp|LoopUdp)-[0-9]+$"));
         assert!(script.contains("Remove-NetFirewallRule -ErrorAction Stop"));
         assert!(!script.contains("New-NetFirewallRule"));
     }

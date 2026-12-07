@@ -35,6 +35,23 @@ const CHINA_P2P_DIRECT_DOMAINS: &[&str] = &[
     "todesk.com",
     "kuaige.cloud",
     "kgiot.cc",
+    // Huawei Developer / AppGallery Connect (AGC) / HarmonyOS / Huawei Cloud:
+    // Upstream `geosite-cn` omits `developer.huawei.com` (`@!cn`), which otherwise forces DNS through
+    // overseas DoH (stalling when relays hiccup, issuing Fake-IPs, or misrouting OAuth to `id5` regionCode=jp).
+    "huawei.com",
+    "hicloud.com",
+    "huaweicloud.com",
+    "myhuaweicloud.com",
+    "myhuaweicloud.cn",
+    "myhwclouds.com",
+    "dbankcdn.com",
+    "dbankcloud.cn",
+    "dbankcloud.com",
+    "dbankedge.cn",
+    "hc-cdn.com",
+    "hc-cdn.cn",
+    "vmall.com",
+    "harmonyos.com",
 ];
 
 const CHINA_DIRECT_PROCESSES: &[&str] = &[
@@ -48,9 +65,9 @@ const CHINA_DIRECT_PROCESSES: &[&str] = &[
     "ToDesk",
 ];
 
-/// Built-in AI Cage desktop processes pinned to `HopWay-Static` (with UDP blocked) inside Mihomo,
+/// Built-in AI Cage desktop & CLI processes pinned to `HopWay-Static` (with UDP blocked) inside Mihomo,
 /// providing zero-firewall kernel-level protection even if a child process ignores `HTTP_PROXY`
-/// or the user launches the client directly from the desktop.
+/// or the user launches the client directly from the desktop / terminal.
 const AI_CAGE_PROCESSES: &[&str] = &[
     "Antigravity.exe",
     "language_server.exe",
@@ -59,13 +76,107 @@ const AI_CAGE_PROCESSES: &[&str] = &[
     "Codex.exe",
     "codex.exe",
     "Devin.exe",
+    "devin.exe",
+    "Orca.exe",
+    "orca.exe",
     "Antigravity",
     "language_server",
     "Claude",
+    "claude",
     "Codex",
     "codex",
     "Devin",
+    "devin",
+    "Orca",
+    "orca",
 ];
+
+/// Core AI web, API, and clean-IP inspection domains that must NEVER degrade to 1st-hop airport
+/// relays (e.g. Hong Kong datacenter IPs) when a static exit is configured—protecting regular
+/// browsers (Chrome/Edge) and external Node/Python CLIs (`claude-code`, `gemini-cli`, `aider`) alike.
+const AI_STATIC_LOCKED_DOMAINS: &[&str] = &[
+    "claude.ai",
+    "anthropic.com",
+    "claudeusercontent.com",
+    "chatgpt.com",
+    "openai.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "sora.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "notebooklm.google.com",
+    "jules.google.com",
+    "generativelanguage.googleapis.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "devin.ai",
+    "cognition.ai",
+    "cursor.com",
+    "cursor.sh",
+    "perplexity.ai",
+    "grok.com",
+    "x.ai",
+    "poe.com",
+    "ip.net.coffee",
+    "ping0.cc",
+    "ippure.com",
+];
+
+/// Generic OS shells & language runtimes that must NEVER be pinned globally by `PROCESS-NAME`
+/// even if a user creates a custom AI Cage launcher entry pointing at a terminal/interpreter.
+const GENERIC_SYSTEM_PROCESSES: &[&str] = &[
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "conhost.exe", "explorer.exe",
+    "node.exe", "python.exe", "python3.exe", "pythonw.exe", "java.exe", "javaw.exe",
+    "curl.exe", "git.exe", "ssh.exe", "bash.exe", "wsl.exe",
+    "bash", "zsh", "sh", "fish", "node", "python", "python3", "ruby", "perl",
+    "curl", "git", "ssh", "osascript", "Terminal", "iTerm2",
+];
+
+fn direct_subscription_hosts(cfg: &HopWayConfig) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for sub in cfg.relay_subscriptions.iter().chain(cfg.exit_subscriptions.iter()) {
+        if !sub.enabled || sub.use_proxy || sub.url.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(sub.url.trim()) else { continue };
+        let Some(host) = parsed.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()) else {
+            continue;
+        };
+        if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host.contains(',') {
+            continue;
+        }
+        if AI_STATIC_LOCKED_DOMAINS.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+            continue;
+        }
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+fn collect_ai_cage_process_names(cfg: &HopWayConfig) -> Vec<String> {
+    let mut out: Vec<String> = AI_CAGE_PROCESSES.iter().map(|s| (*s).to_owned()).collect();
+    for app in cfg.caged_apps.iter().filter(|a| a.is_ai_app()) {
+        let raw = app.exe_path.trim().trim_matches('"');
+        if raw.is_empty() {
+            continue;
+        }
+        let leaf = raw.rsplit(['\\', '/']).find(|seg| !seg.is_empty()).unwrap_or("");
+        let proc_name = leaf.strip_suffix(".app").or_else(|| leaf.strip_suffix(".APP")).unwrap_or(leaf);
+        if proc_name.is_empty() || proc_name.contains('%') || proc_name.contains('$') || proc_name.contains(',') {
+            continue;
+        }
+        if GENERIC_SYSTEM_PROCESSES.iter().any(|g| g.eq_ignore_ascii_case(proc_name)) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == proc_name) {
+            out.push(proc_name.to_owned());
+        }
+    }
+    out
+}
 
 const MRS_FILES: &[(&str, &[&str])] = &[
     (
@@ -228,7 +339,28 @@ pub fn find_core_binary(app_data_dir: &Path, override_path: Option<&str>) -> Opt
     None
 }
 
+/// If portable `geodata/*.mrs` files sit next to `HopWay.exe`, copy any missing ones into `app_data_dir/geodata`
+/// so a fresh offline/Mainland machine works out-of-the-box with zero GitHub downloads.
+pub fn seed_bundled_geodata(app_data_dir: &Path) {
+    let Ok(exe) = env::current_exe() else { return };
+    let Some(parent) = exe.parent() else { return };
+    let src_dir = parent.join("geodata");
+    if !src_dir.is_dir() {
+        return;
+    }
+    let dst_dir = geodata_dir(app_data_dir);
+    for (name, _) in MRS_FILES {
+        let dst = dst_dir.join(name);
+        let src = src_dir.join(name);
+        if !dst.is_file() && src.is_file() {
+            let _ = fs::create_dir_all(&dst_dir);
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+}
+
 pub fn geodata_status(app_data_dir: &Path) -> (bool, Vec<String>) {
+    seed_bundled_geodata(app_data_dir);
     let dir = geodata_dir(app_data_dir);
     let mut present = Vec::new();
     for (name, _) in MRS_FILES {
@@ -291,10 +423,12 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
 
     let tun_active = cfg.tun_enabled && crate::firewall::is_elevated();
 
+    let direct_sub_hosts = direct_subscription_hosts(cfg);
+
     // Leak-proof split DNS:
     // - proxy-server-nameserver resolves relay airport hostnames fast in China
     // - overseas & Net Cage domains resolve via encrypted remote DoH (respect-rules: true)
-    // - domestic CN domains resolve locally via 223.5.5.5 / 119.29.29.29 when MRS is present
+    // - domestic CN domains & direct subscription URLs resolve locally via 223.5.5.5 / 119.29.29.29
     let mut dns = Mapping::new();
     dns.insert(k("enable"), Value::Bool(true));
     dns.insert(k("ipv6"), Value::Bool(false));
@@ -314,6 +448,11 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         for d in CHINA_P2P_DIRECT_DOMAINS {
             fake_ip_filter.push(vs(&format!("+.{d}")));
         }
+        for h in &direct_sub_hosts {
+            if h.parse::<std::net::IpAddr>().is_err() {
+                fake_ip_filter.push(vs(&format!("+.{h}")));
+            }
+        }
         if mrs_ready {
             fake_ip_filter.push(vs("rule-set:geosite-private"));
             fake_ip_filter.push(vs("rule-set:geosite-cn"));
@@ -332,15 +471,20 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         ]),
     );
     let mut policy = Mapping::new();
-    let p2p_policy_key = CHINA_P2P_DIRECT_DOMAINS
-        .iter()
-        .map(|d| format!("+.{d}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    policy.insert(
-        k(&p2p_policy_key),
-        Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]),
-    );
+    for d in CHINA_P2P_DIRECT_DOMAINS {
+        policy.insert(
+            k(&format!("+.{d}")),
+            Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]),
+        );
+    }
+    for h in &direct_sub_hosts {
+        if h.parse::<std::net::IpAddr>().is_err() {
+            policy.insert(
+                k(&format!("+.{h}")),
+                Value::Sequence(vec![vs("223.5.5.5"), vs("119.29.29.29")]),
+            );
+        }
+    }
     if mrs_ready {
         policy.insert(
             k("rule-set:geosite-cn,geosite-private"),
@@ -481,19 +625,25 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
 
     // Daily Proxy Group (only used by daily :7897 port).
     // `fallback` instead of `select`: a dead exit chain (e.g. LinkStatic silently dropping the
-    // current airport egress range, or an empty relay pool at bootstrap) must auto-degrade to
-    // relay-only and finally DIRECT, never black-hole the whole machine / TUN-hijacked fetches.
+    // current airport egress range) auto-degrades to relay-only (`HopWay-Relay`), while an empty
+    // relay pool at bootstrap degrades to `DIRECT` so TUN-hijacked subscription fetches work.
+    // When relays ARE present, `DIRECT` is intentionally omitted so overseas daily websites never
+    // silently leak the user's home ISP IP during an airport hiccup.
     // Net Cage stays fail-closed because IN-PORT rules pin it to GROUP_STATIC above.
     let mut daily_members = Vec::new();
     if has_exit { daily_members.push(vs(GROUP_STATIC)); }
-    if !relay_names.is_empty() { daily_members.push(vs(GROUP_RELAY)); }
-    daily_members.push(vs("DIRECT"));
+    if !relay_names.is_empty() {
+        daily_members.push(vs(GROUP_RELAY));
+    } else {
+        daily_members.push(vs("DIRECT"));
+    }
     let mut g_daily = Mapping::new();
     g_daily.insert(k("name"), vs(GROUP_DAILY));
     g_daily.insert(k("type"), vs("fallback"));
     g_daily.insert(k("url"), vs("https://www.gstatic.com/generate_204"));
-    g_daily.insert(k("interval"), Value::Number(60u64.into()));
-    g_daily.insert(k("timeout"), Value::Number(3000u64.into()));
+    g_daily.insert(k("interval"), Value::Number(15u64.into()));
+    g_daily.insert(k("timeout"), Value::Number(5000u64.into()));
+    g_daily.insert(k("lazy"), Value::Bool(false));
     g_daily.insert(k("proxies"), Value::Sequence(daily_members));
     groups.push(Value::Mapping(g_daily));
 
@@ -521,11 +671,31 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         rules.push(vs("AND,((DST-PORT,22),(RULE-SET,geoip-cn)),DIRECT"));
     }
 
-    // Zero-firewall AI Cage kernel safety net: pin all built-in AI client processes to HopWay-Static
-    // (rejecting UDP/QUIC/WebRTC) regardless of daily_mode (even if daily_mode == "direct").
-    for proc_name in AI_CAGE_PROCESSES {
+    // Keep direct subscription servers (`use_proxy == false`) DIRECT even under TUN / global mode
+    // so emergency auto-refresh never deadlocks when all existing airport relays are unreachable.
+    for h in &direct_sub_hosts {
+        if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+            rules.push(vs(&format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")));
+        } else if h.parse::<std::net::IpAddr>().is_err() {
+            rules.push(vs(&format!("DOMAIN,{h},DIRECT")));
+        }
+    }
+
+    // Zero-firewall AI Cage kernel safety net: pin all built-in + custom AI client processes to
+    // HopWay-Static (rejecting UDP/QUIC/WebRTC) regardless of daily_mode (even if daily_mode == "direct").
+    for proc_name in collect_ai_cage_process_names(cfg) {
         rules.push(vs(&format!("AND,((PROCESS-NAME,{proc_name}),(NETWORK,UDP)),REJECT")));
         rules.push(vs(&format!("PROCESS-NAME,{proc_name},{GROUP_STATIC}")));
+    }
+
+    // Domain-level anti-ban lock: when a static exit is configured, pin core AI platforms & IP-risk
+    // checkers directly to `HopWay-Static` (blocking UDP/QUIC) so ordinary browsers and Node/Python CLIs
+    // never accidentally hit a 1st-hop Hong Kong relay during a transient daily-group fallback.
+    if has_exit {
+        for domain in AI_STATIC_LOCKED_DOMAINS {
+            rules.push(vs(&format!("AND,((DOMAIN-SUFFIX,{domain}),(NETWORK,UDP)),REJECT")));
+            rules.push(vs(&format!("DOMAIN-SUFFIX,{domain},{GROUP_STATIC}")));
+        }
     }
 
     // Helper: block overseas WebRTC STUN UDP probes & QUIC (UDP:443) under TUN mode so clients
@@ -781,11 +951,41 @@ impl MihomoManager {
             return Err(msg);
         }
         *self.last_error.lock().unwrap() = None;
+        // Override any stale selection remembered in runtime/cache.db (`store-selected: true`)
+        // so cold-start & reload always match `cfg.active_relay` and `cfg.fallback_enabled`.
+        self.sync_relay_selection_blocking(cfg);
         // Always flush OS DNS cache on core start/restart (especially when toggling TUN off)
         // so stale 198.18.0.x Fake-IP entries never blackhole Antigravity/browsers.
         flush_windows_dns_cache();
 
         Ok(self.status(cfg, app_data_dir))
+    }
+
+    fn sync_relay_selection_blocking(&self, cfg: &HopWayConfig) {
+        use std::io::{Read, Write};
+        if cfg.collect_relay_proxies().is_empty() {
+            return;
+        }
+        let (port, secret) = self.controller_info();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let send_put = |group: &str, target_name: &str| {
+            let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else { return };
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let body = serde_json::json!({ "name": target_name }).to_string();
+            let req = format!(
+                "PUT /proxies/{group} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+            }
+        };
+        if let Some(active) = &cfg.active_relay {
+            send_put(GROUP_RELAY_SELECT, active);
+        }
+        send_put(GROUP_RELAY, if cfg.fallback_enabled { GROUP_RELAY_AUTO } else { GROUP_RELAY_SELECT });
     }
 
     fn controller_info(&self) -> (u16, String) {
@@ -853,6 +1053,31 @@ impl MihomoManager {
             return Err(format!("切换故障转移模式失败 (HTTP {status})"));
         }
         Ok(())
+    }
+
+    /// Query the leaf Hop-1 relay node currently carrying traffic inside Mihomo
+    /// (resolves through `HopWay-Relay` -> `HopWay-Relay-Auto` / `HopWay-Relay-Select` -> leaf node).
+    pub async fn current_effective_relay(&self) -> Option<String> {
+        if !self.is_running() {
+            return None;
+        }
+        let (status, text) = self.api_request(Method::GET, &format!("/proxies/{GROUP_RELAY}"), None).await.ok()?;
+        if status != 200 {
+            return None;
+        }
+        let now = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("now").and_then(|n| n.as_str()).map(str::to_owned))?;
+        if now == GROUP_RELAY_AUTO || now == GROUP_RELAY_SELECT {
+            let (st2, text2) = self.api_request(Method::GET, &format!("/proxies/{now}"), None).await.ok()?;
+            if st2 != 200 {
+                return None;
+            }
+            return serde_json::from_str::<serde_json::Value>(&text2)
+                .ok()
+                .and_then(|v| v.get("now").and_then(|n| n.as_str()).map(str::to_owned));
+        }
+        Some(now)
     }
 
     /// Test latency for a single relay node via Mihomo REST API.
@@ -1121,6 +1346,24 @@ mod tests {
             .iter().filter_map(Value::as_str).collect();
         assert_eq!(members, vec![EXIT_NODE_NAME]);
         assert!(!members.contains(&"DIRECT"));
+
+        let rule_strs: Vec<&str> = rules.iter().filter_map(Value::as_str).collect();
+        assert!(rule_strs.contains(&"DOMAIN-SUFFIX,claude.ai,HopWay-Static"));
+        assert!(rule_strs.contains(&"DOMAIN-SUFFIX,anthropic.com,HopWay-Static"));
+        assert!(rule_strs.contains(&"DOMAIN-SUFFIX,chatgpt.com,HopWay-Static"));
+        assert!(rule_strs.contains(&"DOMAIN-SUFFIX,ip.net.coffee,HopWay-Static"));
+
+        // Direct subscription host (`use_proxy == false`) is routed DIRECT without leaking token
+        cfg.upsert_subscription_ex(
+            "relay", None, "airport-url".into(), "https://sub.example-airport.xyz/api/v1/subscribe?token=secret123".into(),
+            vec![serde_yaml::from_str::<Value>("name: r1\ntype: socks5\nserver: 192.0.2.9\nport: 1080\n").unwrap()],
+            Some("url".into()), Some(24), Some(false), None, None,
+        ).unwrap();
+        let yaml2 = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
+        assert!(!yaml2.contains("secret123"));
+        let doc2: Value = serde_yaml::from_str(&yaml2).unwrap();
+        let rules2: Vec<&str> = doc2.get("rules").unwrap().as_sequence().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(rules2.contains(&"DOMAIN,sub.example-airport.xyz,DIRECT"));
     }
 
     #[test]
@@ -1146,7 +1389,8 @@ mod tests {
         let static_group = groups.iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_STATIC)).unwrap();
         assert_eq!(static_group.get("type").and_then(Value::as_str), Some("select"));
 
-        // With relays present the degradation order is exit-chain -> relay-only -> DIRECT.
+        // With relays present the degradation order is exit-chain -> relay-only (NO DIRECT, so
+        // overseas daily browsing never silently leaks the user's home ISP IP during airport hiccups).
         cfg.upsert_subscription_ex(
             "relay", None, "test-sub".into(), String::new(),
             vec![serde_yaml::from_str::<Value>("name: relay-a\ntype: socks5\nserver: 192.0.2.1\nport: 1080\n").unwrap()],
@@ -1158,7 +1402,8 @@ mod tests {
             .iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_DAILY)).unwrap();
         let members: Vec<&str> = daily.get("proxies").unwrap().as_sequence().unwrap()
             .iter().filter_map(Value::as_str).collect();
-        assert_eq!(members, vec![GROUP_STATIC, GROUP_RELAY, "DIRECT"]);
+        assert_eq!(members, vec![GROUP_STATIC, GROUP_RELAY]);
+        assert!(!members.contains(&"DIRECT"));
     }
 
     #[test]
@@ -1197,6 +1442,25 @@ mod tests {
     fn pins_ai_cage_processes_to_static_exit_after_loopback_even_in_direct_daily_mode() {
         let mut cfg = HopWayConfig::default();
         cfg.daily_mode = "direct".into();
+        // Add a custom AI client (Cursor.exe -> pinned) and a generic shell (powershell.exe -> NOT pinned globally)
+        cfg.caged_apps.push(crate::store::CagedAppConfig {
+            id: "ai-cursor".into(),
+            name: "Cursor".into(),
+            kind: "ai_custom".into(),
+            exe_path: "C:\\Users\\Demo\\AppData\\Local\\Programs\\cursor\\Cursor.exe".into(),
+            inject_chromium_flags: true,
+            lang: "en-US".into(),
+            timezone: "Asia/Tokyo".into(),
+        });
+        cfg.caged_apps.push(crate::store::CagedAppConfig {
+            id: "ai-shell".into(),
+            name: "PowerShell".into(),
+            kind: "ai_custom".into(),
+            exe_path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".into(),
+            inject_chromium_flags: false,
+            lang: "en-US".into(),
+            timezone: "Asia/Tokyo".into(),
+        });
         let tmp = tempfile::tempdir().unwrap();
         let yaml = generate_config_yaml(&cfg, tmp.path(), "test-secret").unwrap();
         let doc: Value = serde_yaml::from_str(&yaml).unwrap();
@@ -1207,12 +1471,24 @@ mod tests {
         let ag_udp_pos = rules.iter().position(|r| *r == "AND,((PROCESS-NAME,Antigravity.exe),(NETWORK,UDP)),REJECT").unwrap();
         let ag_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Antigravity.exe,HopWay-Static").unwrap();
         let devin_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Devin.exe,HopWay-Static").unwrap();
+        let orca_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Orca.exe,HopWay-Static").unwrap();
+        let claude_cli_pos = rules.iter().position(|r| *r == "PROCESS-NAME,claude,HopWay-Static").unwrap();
         let claude_pos = rules.iter().position(|r| *r == "PROCESS-NAME,claude.exe,HopWay-Static").unwrap();
         let codex_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Codex.exe,HopWay-Static").unwrap();
+        let cursor_pos = rules.iter().position(|r| *r == "PROCESS-NAME,Cursor.exe,HopWay-Static").unwrap();
         let direct_pos = rules.iter().position(|r| *r == "MATCH,DIRECT").unwrap();
 
+        assert!(!rules.iter().any(|r| r.contains("powershell.exe")));
         assert!(loop_pos < ag_udp_pos && ag_udp_pos < ag_pos);
-        assert!(ag_pos < direct_pos && devin_pos < direct_pos && claude_pos < direct_pos && codex_pos < direct_pos);
+        assert!(
+            ag_pos < direct_pos
+                && devin_pos < direct_pos
+                && orca_pos < direct_pos
+                && claude_cli_pos < direct_pos
+                && claude_pos < direct_pos
+                && codex_pos < direct_pos
+                && cursor_pos < direct_pos
+        );
 
         // When MRS geodata is present, raw China IPs (e.g. SSH 106.52.x.x:22) must bypass AI process pinning
         let gdir = geodata_dir(tmp.path());

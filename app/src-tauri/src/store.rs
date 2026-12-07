@@ -82,12 +82,18 @@ pub struct CagedAppConfig {
     pub timezone: String,
 }
 
-pub const BUILTIN_AI_IDS: &[&str] = &["antigravity", "claude-desktop", "codex-desktop", "devin-desktop"];
+pub const BUILTIN_AI_IDS: &[&str] = &[
+    "antigravity",
+    "claude-desktop",
+    "codex-desktop",
+    "devin-desktop",
+    "orca-desktop",
+];
 
 impl CagedAppConfig {
     pub fn is_ai_app(&self) -> bool {
         BUILTIN_AI_IDS.contains(&self.id.as_str()) || matches!(self.kind.as_str(),
-            "antigravity" | "claude_desktop" | "codex_desktop" | "devin_desktop" | "ai_custom")
+            "antigravity" | "claude_desktop" | "codex_desktop" | "devin_desktop" | "orca_desktop" | "ai_custom")
     }
 
     pub fn supports_firewall_lock(&self) -> bool {
@@ -108,6 +114,9 @@ pub struct HopWayConfig {
     pub active_relay: Option<String>,
     #[serde(default = "default_true")]
     pub fallback_enabled: bool,
+    /// Automatically refresh URL subscriptions and speed-test relays when failover cannot connect.
+    #[serde(default = "default_true")]
+    pub auto_refresh_on_fail: bool,
     #[serde(default)]
     pub fallback_pool: Vec<String>,
     /// Relays whose exit-leg probe recently succeeded, most-recent first; auto-rotation prefers these.
@@ -176,16 +185,18 @@ fn default_tz() -> String { "Asia/Tokyo".into() }
 
 fn default_caged_apps() -> Vec<CagedAppConfig> {
     #[cfg(target_os = "macos")]
-    let (ag_path, cl_path, cx_path, dv_path) = (
+    let (ag_path, cl_path, cx_path, dv_path, oc_path) = (
         "/Applications/Antigravity.app",
         "/Applications/Claude.app",
         "/Applications/Codex.app",
         "/Applications/Devin.app",
+        "/Applications/Orca.app",
     );
     #[cfg(not(target_os = "macos"))]
-    let (ag_path, cl_path, cx_path, dv_path) = (
+    let (ag_path, cl_path, cx_path, dv_path, oc_path) = (
         "%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe",
         "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe",
+        "",
         "",
         "",
     );
@@ -227,6 +238,15 @@ fn default_caged_apps() -> Vec<CagedAppConfig> {
             timezone: "Asia/Tokyo".into(),
         },
         CagedAppConfig {
+            id: "orca-desktop".into(),
+            name: "Orca".into(),
+            kind: "orca_desktop".into(),
+            exe_path: oc_path.into(),
+            inject_chromium_flags: true,
+            lang: "en-US".into(),
+            timezone: "Asia/Tokyo".into(),
+        },
+        CagedAppConfig {
             id: "clean-browser".into(),
             name: "Net Cage 隔离纯净浏览器".into(),
             kind: "clean_browser".into(),
@@ -246,6 +266,7 @@ impl Default for HopWayConfig {
             relay_customs: Vec::new(),
             active_relay: None,
             fallback_enabled: true,
+            auto_refresh_on_fail: true,
             fallback_pool: Vec::new(),
             relay_good: Vec::new(),
             exit_subscriptions: Vec::new(),
@@ -312,6 +333,7 @@ pub struct StoreView {
     pub relay_nodes: Vec<ProxyItemView>,
     pub active_relay: Option<String>,
     pub fallback_enabled: bool,
+    pub auto_refresh_on_fail: bool,
     pub fallback_pool: Vec<String>,
 
     pub exit_subscriptions: Vec<SubscriptionSummary>,
@@ -388,6 +410,7 @@ pub struct SettingsPatch {
     pub daily_mode: Option<String>,
     pub tun_enabled: Option<bool>,
     pub fallback_enabled: Option<bool>,
+    pub auto_refresh_on_fail: Option<bool>,
     pub probe_interval_secs: Option<u64>,
     pub recovery_threshold: Option<u8>,
     pub pinned_exit_ip: Option<String>,
@@ -605,12 +628,17 @@ pub fn load(path: &Path) -> Result<HopWayConfig, String> {
     if cfg.caged_apps.is_empty() {
         cfg.caged_apps = default_caged_apps();
     } else {
-        // Ensure core AI Cage built-ins (Antigravity, Claude, Codex, Devin) are present for existing users
+        // Ensure core AI Cage built-ins (Antigravity, Claude, Codex, Devin, Orca) are present for existing users
         for builtin in default_caged_apps() {
-            if matches!(builtin.id.as_str(), "antigravity" | "claude-desktop" | "codex-desktop" | "devin-desktop")
+            if BUILTIN_AI_IDS.contains(&builtin.id.as_str())
                 && !cfg.caged_apps.iter().any(|a| a.id == builtin.id)
             {
-                cfg.caged_apps.insert(0, builtin);
+                let insert_at = cfg
+                    .caged_apps
+                    .iter()
+                    .position(|a| a.kind == "clean_browser" || a.kind == "custom" || a.kind == "ai_custom")
+                    .unwrap_or(cfg.caged_apps.len());
+                cfg.caged_apps.insert(insert_at, builtin);
             }
         }
     }
@@ -744,8 +772,10 @@ pub fn fetch_subscription_once(raw_url: &str, proxy_port: Option<u16>, custom_ua
         "=http,https".to_string(),
         "--proto-redir".to_string(),
         "=http,https".to_string(),
+        "--connect-timeout".to_string(),
+        "8".to_string(),
         "--max-time".to_string(),
-        "25".to_string(),
+        "15".to_string(),
         "--max-filesize".to_string(),
         MAX_DOWNLOAD.to_string(),
         "--dump-header".to_string(),
@@ -756,6 +786,9 @@ pub fn fetch_subscription_once(raw_url: &str, proxy_port: Option<u16>, custom_ua
     if let Some(port) = proxy_port {
         args.push("--proxy".to_string());
         args.push(format!("http://127.0.0.1:{port}"));
+    } else {
+        args.push("--noproxy".to_string());
+        args.push("*".to_string());
     }
     let mut cmd = Command::new(curl);
     cmd.args(&args)
@@ -1172,6 +1205,7 @@ impl HopWayConfig {
             self.active_relay = relays.first().map(|(n, _, _)| n.clone());
         }
         self.fallback_pool.retain(|n| relay_names.contains(n.as_str()));
+        self.relay_good.retain(|n| relay_names.contains(n.as_str()));
 
         let exits = self.collect_exit_candidates();
         if let Some(cur) = &self.active_exit_ref {
@@ -1208,6 +1242,7 @@ impl HopWayConfig {
             relay_nodes,
             active_relay: self.active_relay.clone(),
             fallback_enabled: self.fallback_enabled,
+            auto_refresh_on_fail: self.auto_refresh_on_fail,
             fallback_pool: self.fallback_pool.clone(),
 
             exit_subscriptions: self.exit_subscriptions.iter().map(|s| SubscriptionSummary {

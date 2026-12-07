@@ -9,6 +9,7 @@ mod mihomo_core;
 mod node_uri;
 mod store;
 mod sysproxy;
+mod tray_icon;
 
 use serde::Serialize;
 use std::{
@@ -22,7 +23,7 @@ use std::{
 };
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{TrayIcon, TrayIconBuilder},
     Emitter, Manager, State,
 };
 
@@ -45,15 +46,31 @@ struct RelayFailoverState {
     last_rotate: Option<std::time::Instant>,
     rotating: bool,
     failed: Vec<(String, std::time::Instant)>,
+    outage_attempts: u32,
+    last_sub_refresh: Option<std::time::Instant>,
 }
 
 impl Default for RelayFailoverState {
     fn default() -> Self {
-        Self { last_rotate: None, rotating: false, failed: Vec::new() }
+        Self {
+            last_rotate: None,
+            rotating: false,
+            failed: Vec::new(),
+            outage_attempts: 0,
+            last_sub_refresh: None,
+        }
     }
 }
 
-struct TrayHandles(Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>);
+struct TrayInner {
+    tray: TrayIcon<tauri::Wry>,
+    status_item: MenuItem<tauri::Wry>,
+    route_item: MenuItem<tauri::Wry>,
+    last_visual: Option<tray_icon::TrayVisualState>,
+    last_tooltip: String,
+}
+
+struct TrayHandles(Mutex<Option<TrayInner>>);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,17 +186,32 @@ fn sync_watchdog(state: &RuntimeState, cfg: &store::HopWayConfig) {
 }
 
 /// React to watchdog snapshots: on a *link-dead* trip (probe timeout, not IP drift / drill)
-/// rotate the active relay so the exit chain gets a source IP range the static exit accepts.
-/// On a clean `open` the cooldown list is cleared and the surviving relay stays persisted as
-/// the last-known-good line for the next cold start.
+/// rotate the active relay (only when `fallback_enabled` is true!) so the exit chain gets a
+/// source IP range the static exit accepts. On a clean `open` the cooldown list is cleared and
+/// the actual leaf relay serving traffic inside Mihomo is persisted as proven-good (`relay_good`).
 fn on_gate_snapshot(app: &tauri::AppHandle, snap: &gatekeeper::GatekeeperSnapshot) {
     let Some(st) = app.try_state::<RuntimeState>() else { return };
     if snap.state == "open" {
-        st.relay_failover.lock().unwrap().failed.clear();
-        // Remember the surviving relay as proven-good so the next rotation prefers it.
-        if let Ok(path) = config_file(app) {
+        {
+            let mut fo = st.relay_failover.lock().unwrap();
+            fo.failed.clear();
+            fo.outage_attempts = 0;
+        }
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(st) = app2.try_state::<RuntimeState>() else { return };
+            let live_leaf = st.mihomo.current_effective_relay().await;
+            let Ok(path) = config_file(&app2) else { return };
             let mut cfg = st.config.lock().unwrap();
-            if let Some(cur) = cfg.active_relay.clone() {
+            let valid_names: HashSet<String> = cfg
+                .collect_relay_proxies()
+                .into_iter()
+                .map(|(n, _, _)| n)
+                .collect();
+            let chosen = live_leaf
+                .filter(|n| valid_names.contains(n))
+                .or_else(|| cfg.active_relay.clone().filter(|n| valid_names.contains(n)));
+            if let Some(cur) = chosen {
                 if cfg.relay_good.first() != Some(&cur) {
                     cfg.relay_good.retain(|n| n != &cur);
                     cfg.relay_good.insert(0, cur);
@@ -187,7 +219,7 @@ fn on_gate_snapshot(app: &tauri::AppHandle, snap: &gatekeeper::GatekeeperSnapsho
                     let _ = store::save(&path, &cfg);
                 }
             }
-        }
+        });
         return;
     }
     if snap.state != "tripped" {
@@ -197,6 +229,13 @@ fn on_gate_snapshot(app: &tauri::AppHandle, snap: &gatekeeper::GatekeeperSnapsho
     if !reason.contains("链路中断") {
         return; // IP drift or drill: relay selection is not the problem
     }
+    let (fb_on, refresh_on) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.fallback_enabled, cfg.auto_refresh_on_fail)
+    };
+    if !fb_on && !refresh_on {
+        return; // Both auto-failover and auto-refresh-on-fail are explicitly turned off
+    }
     let now = std::time::Instant::now();
     {
         let mut fo = st.relay_failover.lock().unwrap();
@@ -204,36 +243,219 @@ fn on_gate_snapshot(app: &tauri::AppHandle, snap: &gatekeeper::GatekeeperSnapsho
             return;
         }
         if let Some(t) = fo.last_rotate {
-            if now.duration_since(t) < std::time::Duration::from_secs(25) {
+            // Short post-swap settle window (6s) so the triggered probe finishes before rotating again.
+            if now.duration_since(t) < std::time::Duration::from_secs(6) {
                 return;
             }
         }
         fo.rotating = true;
-        fo.last_rotate = Some(now);
     }
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         let Some(st) = app2.try_state::<RuntimeState>() else { return };
         let result = rotate_relay_once(&app2, &st).await;
-        st.relay_failover.lock().unwrap().rotating = false;
+        {
+            let mut fo = st.relay_failover.lock().unwrap();
+            fo.rotating = false;
+            fo.last_rotate = Some(std::time::Instant::now());
+        }
         if let Err(e) = result {
             st.gatekeeper.push_log("warn", format!("出口链路自动换线失败：{e}"));
         }
     });
 }
 
-async fn rotate_relay_once(app: &tauri::AppHandle, st: &RuntimeState) -> Result<(), String> {
+/// Refresh enabled URL subscriptions, reload Mihomo if updated, speed-test all relay nodes
+/// concurrently (emitting live UI delays), and hot-swap into the lowest-latency reachable node.
+async fn auto_refresh_and_pick_fastest(app: &tauri::AppHandle, st: &RuntimeState) -> Result<bool, String> {
+    let dir = app_data_dir(app)?;
     let path = config_file(app)?;
-    let (candidates, current, fallback_enabled) = {
+    let jobs: Vec<(String, String, String, String, bool, Option<String>)> = {
+        let cfg = st.config.lock().unwrap();
+        let mut list = Vec::new();
+        for (hop, subs) in [("relay", &cfg.relay_subscriptions), ("exit", &cfg.exit_subscriptions)] {
+            for s in subs {
+                if s.enabled && s.source_kind == "url" && !s.url.trim().is_empty() {
+                    list.push((hop.to_owned(), s.id.clone(), s.name.clone(), s.url.clone(), s.use_proxy, s.user_agent.clone()));
+                }
+            }
+        }
+        list
+    };
+
+    st.gatekeeper.push_log(
+        "info",
+        if jobs.is_empty() {
+            "🔄 链路持续中断：正在并发测速全部中转节点并自动优选...".to_string()
+        } else {
+            format!("🔄 链路持续中断：正在自动刷新 {} 个远程订阅并重新测速优选...", jobs.len())
+        },
+    );
+
+    let daily_port = st.config.lock().unwrap().daily_port;
+    let core_up = st.mihomo.is_running();
+    let mut updated_subs = 0usize;
+    let mut total_fetched_nodes = 0usize;
+    let mut fetched_items = Vec::new();
+
+    for (hop, id, name, url, use_proxy, ua) in jobs {
+        // When proxy is currently dead, only offer daily_port if the user explicitly set `use_proxy`,
+        // avoiding a wasted 15s fallback stall on dead :7897 for normal direct airport URLs.
+        let dp = if core_up && use_proxy { Some(daily_port) } else { None };
+        if let Ok(Ok(fetched)) = tauri::async_runtime::spawn_blocking(move || {
+            store::fetch_subscription_smart(&url, use_proxy, dp, ua.as_deref())
+        })
+        .await
+        {
+            updated_subs += 1;
+            total_fetched_nodes += fetched.proxies.len();
+            fetched_items.push((hop, id, name, fetched));
+        }
+    }
+
+    if !fetched_items.is_empty() {
+        let cfg_clone = {
+            let mut cfg = st.config.lock().unwrap();
+            for (hop, id, name, fetched) in fetched_items {
+                let _ = cfg.upsert_subscription_ex(&hop, Some(id), name, String::new(), fetched.proxies, None, None, None, None, fetched.sub_info);
+            }
+            cfg.reconcile_selections();
+            store::save(&path, &cfg)?;
+            cfg.clone()
+        };
+        if st.mihomo.is_running() {
+            let mihomo = Arc::clone(&st.mihomo);
+            let c = cfg_clone.clone();
+            let d = dir.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &d)).await;
+        }
+        // Fresh subscription may contain rotated server IPs/ports, so clear old failure cooldowns.
+        st.relay_failover.lock().unwrap().failed.clear();
+        sync_watchdog(st, &cfg_clone);
+        st.gatekeeper.push_log(
+            "ok",
+            format!("已自动更新 {updated_subs} 个订阅（共 {total_fetched_nodes} 个节点），正在测速筛选最快线路..."),
+        );
+    }
+
+    let (relay_names, starred_pool) = {
         let cfg = st.config.lock().unwrap();
         let names: Vec<String> = cfg.collect_relay_proxies().into_iter().map(|(n, _, _)| n).collect();
-        (names, cfg.active_relay.clone(), cfg.fallback_enabled)
+        (names, cfg.fallback_pool.clone())
     };
+    if relay_names.is_empty() || !st.mihomo.is_running() {
+        emit_overview(app, st);
+        return Ok(false);
+    }
+
+    let total = relay_names.len();
+    let app_emit = app.clone();
+    let delays = st
+        .mihomo
+        .test_relay_delays_streaming(relay_names, move |name, delay| {
+            let _ = app_emit.emit(
+                "hopway:relay-delay",
+                RelayDelayEvent {
+                    name: name.to_owned(),
+                    delay: delay.map(|v| v as i64).unwrap_or(-1),
+                },
+            );
+        })
+        .await;
+
+    let failed_set: HashSet<String> = st
+        .relay_failover
+        .lock()
+        .unwrap()
+        .failed
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+
+    let mut reachable: Vec<(String, u64)> = delays
+        .into_iter()
+        .filter_map(|(n, d)| d.map(|ms| (n, ms)))
+        .collect();
+    reachable.sort_by_key(|(_, ms)| *ms);
+    let reachable_cnt = reachable.len();
+
+    // Prefer fastest reachable starred node (not recently failed on exit leg), then fastest overall reachable node.
+    let best = reachable
+        .iter()
+        .find(|(n, _)| starred_pool.contains(n) && !failed_set.contains(n))
+        .or_else(|| reachable.iter().find(|(n, _)| !failed_set.contains(n)))
+        .or_else(|| reachable.first())
+        .cloned();
+
+    if let Some((best_name, best_ms)) = best {
+        {
+            let mut cfg = st.config.lock().unwrap();
+            cfg.active_relay = Some(best_name.clone());
+            store::save(&path, &cfg)?;
+        }
+        st.mihomo.hot_swap_relay(&best_name, false).await?;
+        st.gatekeeper.push_log(
+            "ok",
+            format!("⚡ 自动测速优选完成（{reachable_cnt}/{total} 可达）→ 已切至「{best_name}」({best_ms} ms)，正在复检出口..."),
+        );
+        st.gatekeeper.trigger_probe();
+        emit_overview(app, st);
+        Ok(true)
+    } else {
+        st.gatekeeper.push_log(
+            "warn",
+            format!("自动刷新测速完成：0/{total} 个中转节点可达，请检查本机网络或稍后自动重试"),
+        );
+        emit_overview(app, st);
+        Ok(false)
+    }
+}
+
+async fn rotate_relay_once(app: &tauri::AppHandle, st: &RuntimeState) -> Result<(), String> {
+    const SUB_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+
+    let path = config_file(app)?;
+    let (candidates, current, fallback_enabled, auto_refresh_on_fail) = {
+        let cfg = st.config.lock().unwrap();
+        let names: Vec<String> = cfg.collect_relay_proxies().into_iter().map(|(n, _, _)| n).collect();
+        (names, cfg.active_relay.clone(), cfg.fallback_enabled, cfg.auto_refresh_on_fail)
+    };
+    if !fallback_enabled && !auto_refresh_on_fail {
+        return Ok(());
+    }
+
+    let now = std::time::Instant::now();
+    let can_refresh_now = {
+        let fo = st.relay_failover.lock().unwrap();
+        auto_refresh_on_fail
+            && fo.last_sub_refresh.map(|t| now.duration_since(t) >= SUB_REFRESH_COOLDOWN).unwrap_or(true)
+    };
+    let attempts_so_far = st.relay_failover.lock().unwrap().outage_attempts;
+
+    // Trigger auto-subscription-refresh + full speed-test when:
+    // - user only enabled `auto_refresh_on_fail` (manual relay mode), OR
+    // - relay pool is empty, OR
+    // - >= 2 quick relay rotations already failed in this outage episode!
+    if can_refresh_now && (!fallback_enabled || candidates.is_empty() || attempts_so_far >= 2) {
+        st.relay_failover.lock().unwrap().last_sub_refresh = Some(now);
+        if auto_refresh_and_pick_fastest(app, st).await? {
+            return Ok(());
+        }
+    }
+
+    if !fallback_enabled {
+        return Ok(());
+    }
     if candidates.is_empty() {
         return Err("没有可用中转节点，无法自动换线".into());
     }
-    let now = std::time::Instant::now();
-    let pick = {
+    let effective_current = st
+        .mihomo
+        .current_effective_relay()
+        .await
+        .filter(|n| candidates.contains(n))
+        .or(current);
+    let (pick, exhausted_all) = {
         let mut fo = st.relay_failover.lock().unwrap();
         fo.failed.retain(|(_, t)| now.duration_since(*t) < std::time::Duration::from_secs(600));
         let failed: HashSet<String> = fo.failed.iter().map(|(n, _)| n.clone()).collect();
@@ -251,27 +473,39 @@ async fn rotate_relay_once(app: &tauri::AppHandle, st: &RuntimeState) -> Result<
                 ordered.push(n.clone());
             }
         }
-        let mut pick = ordered.iter().find(|n| Some((*n).clone()) != current && !failed.contains(*n)).cloned();
+        let mut pick = ordered
+            .iter()
+            .find(|n| Some((*n).clone()) != effective_current && !failed.contains(*n))
+            .cloned();
+        let mut exhausted = false;
         if pick.is_none() {
+            exhausted = true;
             // Every line already failed recently: forget the cooldown and keep exploring.
             fo.failed.clear();
-            pick = ordered.into_iter().find(|n| Some(n.clone()) != current);
+            pick = ordered.into_iter().find(|n| Some(n.clone()) != effective_current);
         }
         let Some(pick) = pick else { return Err("所有中转均已尝试失败".into()) };
-        if let Some(cur) = &current {
+        if let Some(cur) = &effective_current {
             fo.failed.push((cur.clone(), now));
         }
-        pick
+        fo.outage_attempts = fo.outage_attempts.saturating_add(1);
+        (pick, exhausted)
     };
+
+    // If all candidates were exhausted (e.g. single-node / 2-node sub) and refresh hasn't run yet, run it now!
+    if exhausted_all && can_refresh_now {
+        st.relay_failover.lock().unwrap().last_sub_refresh = Some(std::time::Instant::now());
+        if auto_refresh_and_pick_fastest(app, st).await? {
+            return Ok(());
+        }
+    }
+
     {
         let mut cfg = st.config.lock().unwrap();
         cfg.active_relay = Some(pick.clone());
         store::save(&path, &cfg)?;
     }
     st.mihomo.hot_swap_relay(&pick, false).await?;
-    if fallback_enabled {
-        let _ = st.mihomo.set_fallback_mode(false).await;
-    }
     let attempts = st.relay_failover.lock().unwrap().failed.len();
     st.gatekeeper.push_log("info", format!("出口链路中断，自动换线 → {pick}（累计尝试 {attempts} 条，正在复检）"));
     st.gatekeeper.trigger_probe();
@@ -280,16 +514,25 @@ async fn rotate_relay_once(app: &tauri::AppHandle, st: &RuntimeState) -> Result<
 }
 
 fn update_tray(app: &tauri::AppHandle, cfg: &store::HopWayConfig, gate: &gatekeeper::GatekeeperSnapshot) {
+    let core_running = app
+        .try_state::<RuntimeState>()
+        .map(|st| st.mihomo.is_running())
+        .unwrap_or(gate.state != "core_stopped");
+    let tun_active = cfg.tun_enabled && firewall::is_elevated();
+    let visual = tray_icon::TrayVisualState::from_runtime(&gate.state, core_running, tun_active);
+
     let Some(handles) = app.try_state::<TrayHandles>() else { return };
-    if let Ok(guard) = handles.0.lock() {
-        if let Some((status_item, route_item)) = guard.as_ref() {
+    if let Ok(mut guard) = handles.0.lock() {
+        if let Some(inner) = guard.as_mut() {
+            let tun_suffix = if core_running && tun_active { " · TUN" } else { "" };
             let state_label = match gate.state.as_str() {
-                "open" => "Net Cage：已锁定放行",
-                "tripped" => "Net Cage：已熔断拦截",
-                "recovering" => "Net Cage：自动恢复复检中",
-                "verifying" => "Net Cage：正在校验出口",
-                "unconfigured" => "Net Cage：待配置静态出口",
-                _ => "Net Cage：内核未启动",
+                "open" => format!("🟢 Net Cage：已锁定放行{tun_suffix}"),
+                "tripped" => "🔴 Net Cage：已熔断拦截（断开保护）".into(),
+                "recovering" => "🟠 Net Cage：自动恢复复检中".into(),
+                "verifying" => "🟠 Net Cage：正在校验出口".into(),
+                "unconfigured" if core_running => format!("🔵 日常代理运行中{tun_suffix}（待配静态出口）"),
+                "unconfigured" => "⚪ Net Cage：待配置静态出口".into(),
+                _ => "⚪ Net Cage：内核已停止".into(),
             };
             let relay = cfg.active_relay.as_deref().unwrap_or("未选中转");
             let ip = gate
@@ -297,8 +540,26 @@ fn update_tray(app: &tauri::AppHandle, cfg: &store::HopWayConfig, gate: &gatekee
                 .as_deref()
                 .or(gate.observed_ip.as_deref())
                 .unwrap_or("未锁定");
-            let _ = status_item.set_text(state_label);
-            let _ = route_item.set_text(format!("链路：{relay} → {ip}"));
+            let route_text = format!("链路：{relay} → {ip}");
+            let tooltip = match gate.state.as_str() {
+                "tripped" => {
+                    let reason = gate.trip_reason.as_deref().unwrap_or("出口异常已阻断");
+                    format!("HopWay · 已熔断拦截\n{reason}")
+                }
+                _ if !core_running => "HopWay · 内核已停止（点击打开菜单）".into(),
+                _ => format!("HopWay · {}\n{route_text}", state_label.trim_start_matches(|c: char| !c.is_ascii_alphabetic() && !('\u{4e00}'..='\u{9fff}').contains(&c)).trim()),
+            };
+
+            let _ = inner.status_item.set_text(&state_label);
+            let _ = inner.route_item.set_text(&route_text);
+            if inner.last_visual != Some(visual) {
+                let _ = inner.tray.set_icon(Some(tray_icon::icon_for_state(visual)));
+                inner.last_visual = Some(visual);
+            }
+            if inner.last_tooltip != tooltip {
+                let _ = inner.tray.set_tooltip(Some(&tooltip));
+                inner.last_tooltip = tooltip;
+            }
         }
     };
 }
@@ -819,6 +1080,15 @@ async fn update_settings(
                 fallback_changed = Some(fb);
             }
         }
+        if let Some(arf) = patch.auto_refresh_on_fail {
+            if cfg.auto_refresh_on_fail != arf {
+                cfg.auto_refresh_on_fail = arf;
+                state.gatekeeper.push_log(
+                    "info",
+                    if arf { "已开启断连自动刷新订阅并测速优选" } else { "已关闭断连自动刷新订阅并测速优选" },
+                );
+            }
+        }
         if let Some(secs) = patch.probe_interval_secs {
             cfg.probe_interval_secs = secs.clamp(5, 120);
         }
@@ -1058,8 +1328,10 @@ async fn save_caged_app(
     state: State<'_, RuntimeState>,
     entry: store::CagedAppConfig,
 ) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
     let path = config_file(&app)?;
-    {
+    let is_ai = entry.is_ai_app();
+    let cfg_clone = {
         let mut cfg = state.config.lock().unwrap();
         if let Some(existing) = cfg.caged_apps.iter_mut().find(|a| a.id == entry.id) {
             *existing = entry.clone();
@@ -1071,6 +1343,12 @@ async fn save_caged_app(
             cfg.caged_apps.push(item);
         }
         store::save(&path, &cfg)?;
+        cfg.clone()
+    };
+    if is_ai && state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
     }
     state.gatekeeper.push_log("info", format!("已更新 Net Cage 软件配置「{}」", entry.name));
     emit_overview(&app, &state);
@@ -1083,11 +1361,19 @@ async fn remove_caged_app(
     state: State<'_, RuntimeState>,
     app_id: String,
 ) -> Result<AppOverview, String> {
+    let dir = app_data_dir(&app)?;
     let path = config_file(&app)?;
-    {
+    let (was_ai, cfg_clone) = {
         let mut cfg = state.config.lock().unwrap();
+        let was_ai = cfg.caged_apps.iter().any(|a| a.id == app_id && a.is_ai_app());
         cfg.caged_apps.retain(|a| a.id != app_id);
         store::save(&path, &cfg)?;
+        (was_ai, cfg.clone())
+    };
+    if was_ai && state.mihomo.is_running() {
+        let mihomo = Arc::clone(&state.mihomo);
+        let c = cfg_clone.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
     }
     emit_overview(&app, &state);
     build_overview(&app, &state)
@@ -1632,7 +1918,7 @@ fn main() {
                 update_window_region(&webview.window(), None);
             }
 
-            // Explicitly set freshly embedded HopWay app icon on window & system tray
+            // Explicitly set freshly embedded HopWay app icon on main window; tray uses state-colored crisp SDF icons
             #[cfg(windows)]
             {
                 let app_icon_hi = tauri::include_image!("icons/128x128.png");
@@ -1640,7 +1926,7 @@ fn main() {
                     let _ = main_win.set_icon(app_icon_hi);
                 }
             }
-            let tray_icon_img = tauri::include_image!("icons/64x64.png");
+            let tray_icon_img = tray_icon::icon_for_state(tray_icon::TrayVisualState::Stopped);
 
             // Background FlClash-style scheduled subscription auto-update checker (every 15 min)
             let sub_app = app.handle().clone();
@@ -1719,16 +2005,15 @@ fn main() {
                 }
             }
 
-            let status_item = MenuItem::with_id(app, "status", "Net Cage：内核未启动", false, None::<&str>)?;
+            let status_item = MenuItem::with_id(app, "status", "⚪ Net Cage：内核已停止", false, None::<&str>)?;
             let route_item = MenuItem::with_id(app, "route", "链路：待配置", false, None::<&str>)?;
             let main_item = MenuItem::with_id(app, "main", "打开主窗口", true, None::<&str>)?;
             let widget_item = MenuItem::with_id(app, "widget", "显示悬浮窗", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide", "隐藏悬浮窗", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 HopWay（同步关闭 AI Cage 应用）", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&status_item, &route_item, &main_item, &widget_item, &hide_item, &quit_item])?;
-            *app.state::<TrayHandles>().0.lock().unwrap() = Some((status_item, route_item));
 
-            TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .icon(tray_icon_img)
                 .tooltip("HopWay · Net Cage")
                 .menu(&menu)
@@ -1746,6 +2031,19 @@ fn main() {
                     _ => (),
                 })
                 .build(app)?;
+
+            *app.state::<TrayHandles>().0.lock().unwrap() = Some(TrayInner {
+                tray,
+                status_item,
+                route_item,
+                last_visual: Some(tray_icon::TrayVisualState::Stopped),
+                last_tooltip: "HopWay · Net Cage".into(),
+            });
+            if let Some(st) = app.try_state::<RuntimeState>() {
+                let cfg_now = st.config.lock().unwrap().clone();
+                let snap_now = st.gatekeeper.snapshot();
+                update_tray(app.handle(), &cfg_now, &snap_now);
+            }
 
             Ok(())
         })
