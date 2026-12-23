@@ -360,66 +360,101 @@ impl Gatekeeper {
     }
 }
 
+fn parse_egress_response(text: &str, is_trace: bool) -> Option<(IpAddr, Option<String>)> {
+    if is_trace {
+        let ip = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ip="))
+            .and_then(|s| s.trim().parse::<IpAddr>().ok());
+        let cc = text
+            .lines()
+            .find_map(|l| l.strip_prefix("loc="))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()));
+        ip.map(|ip| (ip, cc))
+    } else {
+        text.trim().parse::<IpAddr>().ok().map(|ip| (ip, None))
+    }
+}
+
 /// Probe actual egress IP and ISO-2 country code through Mihomo's strict-static upstream port.
 /// Tries Cloudflare trace first (gives both `ip=` and `loc=` in one request), then falls back to ipify/ifconfig.
 pub fn probe_egress_ip(proxy_port: u16) -> Option<(IpAddr, Option<String>)> {
-    #[cfg(windows)]
-    let curl = {
-        let system = std::env::var_os("SystemRoot")?;
-        Path::new(&system).join("System32").join("curl.exe")
-    };
-    #[cfg(not(windows))]
-    let curl = Path::new("/usr/bin/curl").to_path_buf();
-
-    let proxy = format!("http://127.0.0.1:{proxy_port}");
     let endpoints = [
         ("https://1.1.1.1/cdn-cgi/trace", true),
         ("https://api.ipify.org", false),
         ("https://ifconfig.me/ip", false),
     ];
     let started = std::time::Instant::now();
-    for (url, is_trace) in endpoints {
-        // Cap total probe wall-time (~8s) so a dead upstream tunnel fails fast instead of blocking 21s.
-        if started.elapsed() >= Duration::from_secs(7) {
-            break;
-        }
-        let mut cmd = Command::new(&curl);
-        cmd.args([
-            "-4", "--silent", "--fail", "--connect-timeout", "3", "--max-time", "4",
-            "--proxy", &proxy,
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        if is_trace {
-            let ip = text
-                .lines()
-                .find_map(|l| l.strip_prefix("ip="))
-                .and_then(|s| s.trim().parse::<IpAddr>().ok());
-            let cc = text
-                .lines()
-                .find_map(|l| l.strip_prefix("loc="))
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()));
-            if let Some(ip) = ip {
-                return Some((ip, cc));
+
+    #[cfg(target_os = "android")]
+    {
+        for (url, is_trace) in endpoints {
+            if started.elapsed() >= Duration::from_secs(7) {
+                break;
             }
-        } else if let Ok(ip) = text.trim().parse::<IpAddr>() {
-            return Some((ip, None));
+            let Ok((status, _hdrs, body)) = crate::android_bridge::http_get(
+                url,
+                Some(proxy_port),
+                Some("curl/8.7.1"),
+                3000,
+                4000,
+                4096,
+            ) else {
+                continue;
+            };
+            if !(200..300).contains(&status) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&body);
+            if let Some(res) = parse_egress_response(&text, is_trace) {
+                return Some(res);
+            }
         }
+        return None;
     }
-    None
+
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(windows)]
+        let curl = {
+            let system = std::env::var_os("SystemRoot")?;
+            Path::new(&system).join("System32").join("curl.exe")
+        };
+        #[cfg(not(windows))]
+        let curl = Path::new("/usr/bin/curl").to_path_buf();
+
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        for (url, is_trace) in endpoints {
+            // Cap total probe wall-time (~8s) so a dead upstream tunnel fails fast instead of blocking 21s.
+            if started.elapsed() >= Duration::from_secs(7) {
+                break;
+            }
+            let mut cmd = Command::new(&curl);
+            cmd.args([
+                "-4", "--silent", "--fail", "--connect-timeout", "3", "--max-time", "4",
+                "--proxy", &proxy,
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(res) = parse_egress_response(&text, is_trace) {
+                return Some(res);
+            }
+        }
+        None
+    }
 }
 
 /// Spawn the Gatekeeper TCP listener on `127.0.0.1:<cage_port>`.

@@ -16,16 +16,62 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct Win32ProcessHandle(isize);
+
+#[cfg(windows)]
+impl Drop for Win32ProcessHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != -1 {
+            unsafe {
+                win32::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ChildHandle {
+    Std(Child),
+    #[cfg(windows)]
+    Win32 { handle: Win32ProcessHandle, pid: u32 },
+}
+
+impl ChildHandle {
+    fn pid(&self) -> u32 {
+        match self {
+            ChildHandle::Std(c) => c.id(),
+            #[cfg(windows)]
+            ChildHandle::Win32 { pid, .. } => *pid,
+        }
+    }
+
+    fn is_running(&mut self) -> bool {
+        match self {
+            ChildHandle::Std(c) => matches!(c.try_wait(), Ok(None)),
+            #[cfg(windows)]
+            ChildHandle::Win32 { handle, .. } => unsafe {
+                win32::WaitForSingleObject(handle.0, 0) == win32::WAIT_TIMEOUT
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TrackedCagedProcess {
     pub app_id: String,
     pub app_name: String,
-    child: Child,
+    child: ChildHandle,
 }
 
 impl TrackedCagedProcess {
+    pub fn pid(&self) -> u32 {
+        self.child.pid()
+    }
+
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.is_running()
     }
 }
 
@@ -403,6 +449,25 @@ pub(crate) fn resolve_launch_exe(app: &CagedAppConfig) -> Result<PathBuf, String
     }
 }
 
+/// Map ISO-2 region codes to representative IANA timezones for clean-browser alignment.
+pub fn timezone_for_region(region: &str) -> Option<&'static str> {
+    match region.trim().to_ascii_lowercase().as_str() {
+        "jp" => Some("Asia/Tokyo"),
+        "kr" => Some("Asia/Seoul"),
+        "tw" => Some("Asia/Taipei"),
+        "hk" => Some("Asia/Hong_Kong"),
+        "sg" => Some("Asia/Singapore"),
+        "us" => Some("America/Los_Angeles"),
+        "ca" => Some("America/Toronto"),
+        "gb" => Some("Europe/London"),
+        "de" => Some("Europe/Berlin"),
+        "fr" => Some("Europe/Paris"),
+        "nl" => Some("Europe/Amsterdam"),
+        "au" => Some("Australia/Sydney"),
+        _ => None,
+    }
+}
+
 /// Harden Chromium/Edge `Default/Preferences` so WebRTC never leaks real non-proxied UDP IP
 /// (modern Chromium ignores the old CLI flag and reads these keys from Preferences instead),
 /// and align browser Accept-Language with the target region.
@@ -427,15 +492,29 @@ fn harden_chromium_preferences(profile_dir: &Path, lang: &str, timezone: &str) {
             w.insert("nonproxied_udp_enabled".into(), serde_json::json!(false));
         }
 
-        let is_jp_tz = timezone.to_ascii_lowercase().contains("tokyo");
-        let accept_lang = if lang.trim().is_empty() {
-            if is_jp_tz { "en-US,en,ja-JP,ja".to_string() } else { "en-US,en".to_string() }
-        } else if lang.eq_ignore_ascii_case("ja") || lang.eq_ignore_ascii_case("ja-jp") {
+        let tz_lower = timezone.to_ascii_lowercase();
+        let trimmed_lang = lang.trim();
+        let use_region_primary = trimmed_lang.is_empty() || trimmed_lang.eq_ignore_ascii_case("en-us");
+        let accept_lang = if !use_region_primary {
+            format!("{trimmed_lang},en-US,en")
+        } else if tz_lower.contains("tokyo") {
             "ja-JP,ja,en-US,en".to_string()
-        } else if is_jp_tz {
-            format!("{},en,ja-JP,ja", lang.trim())
+        } else if tz_lower.contains("seoul") {
+            "ko-KR,ko,en-US,en".to_string()
+        } else if tz_lower.contains("taipei") {
+            "zh-TW,zh,en-US,en".to_string()
+        } else if tz_lower.contains("hong_kong") {
+            "zh-HK,zh,en-US,en".to_string()
+        } else if tz_lower.contains("berlin") {
+            "de-DE,de,en-US,en".to_string()
+        } else if tz_lower.contains("paris") {
+            "fr-FR,fr,en-US,en".to_string()
+        } else if tz_lower.contains("amsterdam") {
+            "nl-NL,nl,en-US,en".to_string()
+        } else if tz_lower.contains("london") {
+            "en-GB,en-US,en".to_string()
         } else {
-            format!("{},en", lang.trim())
+            "en-US,en".to_string()
         };
         let intl = obj
             .entry("intl")
@@ -515,8 +594,11 @@ fn configure_proxy(cmd: &mut Command, app: &CagedAppConfig, cage_port: u16) {
         cmd.arg(format!("--proxy-server={http_proxy}"));
         if app.is_ai_app() {
             // Desktop clients reach their language server and login callbacks over loopback.
-            cmd.arg("--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]")
-                .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]");
+            // Do NOT pass `--host-resolver-rules` to AI desktop clients: newer Electron builds
+            // (e.g. Claude Desktop 19.39+) refuse to start when that network-override switch is present.
+            // DNS stays leak-free because `--proxy-server` forwards raw hostnames over HTTP CONNECT
+            // to Gatekeeper -> Mihomo remote DoH / static SOCKS5, reinforced by TUN Fake-IP.
+            cmd.arg("--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]");
         } else {
             cmd.arg("--proxy-bypass-list=<-loopback>")
                 .arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
@@ -527,6 +609,520 @@ fn configure_proxy(cmd: &mut Command, app: &CagedAppConfig, cage_port: u16) {
         if !app.lang.trim().is_empty() {
             cmd.arg(format!("--lang={}", app.lang.trim()));
         }
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    pub const PROCESS_CREATE_PROCESS: u32 = 0x0080;
+    pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const TOKEN_DUPLICATE: u32 = 0x0002;
+    pub const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    pub const SECURITY_IMPERSONATION: i32 = 2;
+    pub const TOKEN_PRIMARY: i32 = 1;
+    pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    pub const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
+    pub const SW_RESTORE: i32 = 9;
+
+    #[repr(C)]
+    pub struct STARTUPINFOW {
+        pub cb: u32,
+        pub lp_reserved: *mut u16,
+        pub lp_desktop: *mut u16,
+        pub lp_title: *mut u16,
+        pub dw_x: u32,
+        pub dw_y: u32,
+        pub dw_x_size: u32,
+        pub dw_y_size: u32,
+        pub dw_x_count_chars: u32,
+        pub dw_y_count_chars: u32,
+        pub dw_fill_attribute: u32,
+        pub dw_flags: u32,
+        pub w_show_window: u16,
+        pub cb_reserved2: u16,
+        pub lp_reserved2: *mut u8,
+        pub h_std_input: isize,
+        pub h_std_output: isize,
+        pub h_std_error: isize,
+    }
+
+    #[repr(C)]
+    pub struct STARTUPINFOEXW {
+        pub startup_info: STARTUPINFOW,
+        pub lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct PROCESS_INFORMATION {
+        pub h_process: isize,
+        pub h_thread: isize,
+        pub dw_process_id: u32,
+        pub dw_thread_id: u32,
+    }
+
+    pub type WndEnumProc = extern "system" fn(isize, isize) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetShellWindow() -> isize;
+        pub fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        pub fn EnumWindows(lp_enum_func: WndEnumProc, lparam: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: isize) -> i32;
+        pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        pub fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        pub fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        pub fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        pub fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut STARTUPINFOW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> i32;
+        pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        pub fn CloseHandle(h_object: isize) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenProcessToken(process_handle: isize, desired_access: u32, token_handle: *mut isize) -> i32;
+        pub fn DuplicateTokenEx(
+            h_existing_token: isize,
+            dw_desired_access: u32,
+            lp_token_attributes: *const c_void,
+            impersonation_level: i32,
+            token_type: i32,
+            ph_new_token: *mut isize,
+        ) -> i32;
+        pub fn CreateProcessWithTokenW(
+            h_token: isize,
+            dw_logon_flags: u32,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut STARTUPINFOW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Quote a single Windows argv token according to MSVCRT / `CommandLineToArgvW` rules.
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn build_windows_command_line(program: &str, args: &[String]) -> String {
+    let mut line = quote_windows_arg(program);
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote_windows_arg(a));
+    }
+    line
+}
+
+#[cfg(windows)]
+fn build_windows_env_block(cmd: &Command) -> Vec<u16> {
+    use std::collections::BTreeMap;
+    use std::os::windows::ffi::OsStrExt;
+
+    // Case-insensitive merge keyed by uppercase name on Windows
+    let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in env::vars_os() {
+        let ks = k.to_string_lossy().into_owned();
+        let vs = v.to_string_lossy().into_owned();
+        map.insert(ks.to_ascii_uppercase(), (ks, vs));
+    }
+    for (k, v_opt) in cmd.get_envs() {
+        let ks = k.to_string_lossy().into_owned();
+        let key_up = ks.to_ascii_uppercase();
+        match v_opt {
+            Some(v) => {
+                map.insert(key_up, (ks, v.to_string_lossy().into_owned()));
+            }
+            None => {
+                map.remove(&key_up);
+            }
+        }
+    }
+
+    let mut block: Vec<u16> = Vec::new();
+    for (_, (k, v)) in map {
+        if k.is_empty() || k.contains('=') {
+            continue;
+        }
+        block.extend(std::ffi::OsStr::new(&format!("{k}={v}")).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Spawn a child process de-elevated under the interactive desktop shell (`explorer.exe`) token
+/// so MSIX Desktop AppX Container apps (Claude Desktop, Codex Desktop) run at Medium IL instead of
+/// being immediately terminated by Windows AppModel when HopWay itself runs as Administrator for TUN.
+#[cfg(windows)]
+fn spawn_unelevated_from_shell(cmd: &mut Command) -> Result<ChildHandle, String> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let prog_w = to_wide_null(&program);
+    let mut cmdline_w = to_wide_null(&build_windows_command_line(&program, &args));
+    let env_w = build_windows_env_block(cmd);
+
+    let shell_hwnd = unsafe { win32::GetShellWindow() };
+    if shell_hwnd == 0 {
+        return Err("找不到桌面 Shell 窗口".into());
+    }
+    let mut explorer_pid: u32 = 0;
+    unsafe {
+        win32::GetWindowThreadProcessId(shell_hwnd, &mut explorer_pid);
+    }
+    if explorer_pid == 0 {
+        return Err("无法定位 explorer.exe 进程".into());
+    }
+
+    // Primary path: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS -> inherits explorer.exe's Medium IL token & identity cleanly
+    let h_explorer = unsafe {
+        win32::OpenProcess(
+            win32::PROCESS_CREATE_PROCESS | win32::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            explorer_pid,
+        )
+    };
+    if h_explorer != 0 {
+        let mut attr_size: usize = 0;
+        unsafe {
+            win32::InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+        }
+        if attr_size > 0 {
+            let mut attr_buf: Vec<u8> = vec![0u8; attr_size];
+            let attr_ptr = attr_buf.as_mut_ptr() as *mut c_void;
+            let init_ok = unsafe { win32::InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) };
+            if init_ok != 0 {
+                let mut parent_handle = h_explorer;
+                let upd_ok = unsafe {
+                    win32::UpdateProcThreadAttribute(
+                        attr_ptr,
+                        0,
+                        win32::PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                        (&mut parent_handle as *mut isize) as *const c_void,
+                        size_of::<isize>(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                };
+                if upd_ok != 0 {
+                    let mut si_ex: win32::STARTUPINFOEXW = unsafe { zeroed() };
+                    si_ex.startup_info.cb = size_of::<win32::STARTUPINFOEXW>() as u32;
+                    si_ex.lp_attribute_list = attr_ptr;
+                    let mut pi: win32::PROCESS_INFORMATION = unsafe { zeroed() };
+                    let created = unsafe {
+                        win32::CreateProcessW(
+                            prog_w.as_ptr(),
+                            cmdline_w.as_mut_ptr(),
+                            null(),
+                            null(),
+                            0,
+                            win32::EXTENDED_STARTUPINFO_PRESENT | win32::CREATE_UNICODE_ENVIRONMENT,
+                            env_w.as_ptr() as *const c_void,
+                            null(),
+                            &mut si_ex.startup_info,
+                            &mut pi,
+                        )
+                    };
+                    unsafe {
+                        win32::DeleteProcThreadAttributeList(attr_ptr);
+                        win32::CloseHandle(h_explorer);
+                    }
+                    if created != 0 {
+                        if pi.h_thread != 0 {
+                            unsafe {
+                                win32::CloseHandle(pi.h_thread);
+                            }
+                        }
+                        return Ok(ChildHandle::Win32 {
+                            handle: Win32ProcessHandle(pi.h_process),
+                            pid: pi.dw_process_id,
+                        });
+                    }
+                } else {
+                    unsafe {
+                        win32::DeleteProcThreadAttributeList(attr_ptr);
+                        win32::CloseHandle(h_explorer);
+                    }
+                }
+            } else {
+                unsafe {
+                    win32::CloseHandle(h_explorer);
+                }
+            }
+        } else {
+            unsafe {
+                win32::CloseHandle(h_explorer);
+            }
+        }
+    }
+
+    // Secondary fallback: DuplicateTokenEx + CreateProcessWithTokenW from explorer.exe
+    let h_proc = unsafe { win32::OpenProcess(win32::PROCESS_QUERY_INFORMATION, 0, explorer_pid) };
+    let h_proc = if h_proc == 0 {
+        unsafe { win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, explorer_pid) }
+    } else {
+        h_proc
+    };
+    if h_proc == 0 {
+        return Err("无法打开桌面 Shell 进程".into());
+    }
+    let mut h_tok: isize = 0;
+    let tok_ok = unsafe { win32::OpenProcessToken(h_proc, win32::TOKEN_DUPLICATE, &mut h_tok) };
+    unsafe {
+        win32::CloseHandle(h_proc);
+    }
+    if tok_ok == 0 || h_tok == 0 {
+        return Err("无法获取桌面令牌".into());
+    }
+    let mut h_primary: isize = 0;
+    let access = win32::TOKEN_ASSIGN_PRIMARY
+        | win32::TOKEN_DUPLICATE
+        | win32::TOKEN_QUERY
+        | win32::TOKEN_ADJUST_DEFAULT
+        | win32::TOKEN_ADJUST_SESSIONID;
+    let dup_ok = unsafe {
+        win32::DuplicateTokenEx(
+            h_tok,
+            access,
+            null(),
+            win32::SECURITY_IMPERSONATION,
+            win32::TOKEN_PRIMARY,
+            &mut h_primary,
+        )
+    };
+    unsafe {
+        win32::CloseHandle(h_tok);
+    }
+    if dup_ok == 0 || h_primary == 0 {
+        return Err("无法复制桌面令牌".into());
+    }
+
+    let mut si: win32::STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<win32::STARTUPINFOW>() as u32;
+    let mut pi: win32::PROCESS_INFORMATION = unsafe { zeroed() };
+    let mut cmdline_w2 = to_wide_null(&build_windows_command_line(&program, &args));
+    let created = unsafe {
+        win32::CreateProcessWithTokenW(
+            h_primary,
+            0,
+            prog_w.as_ptr(),
+            cmdline_w2.as_mut_ptr(),
+            win32::CREATE_UNICODE_ENVIRONMENT,
+            env_w.as_ptr() as *const c_void,
+            null(),
+            &mut si,
+            &mut pi,
+        )
+    };
+    let last_err = unsafe { win32::GetLastError() };
+    unsafe {
+        win32::CloseHandle(h_primary);
+    }
+    if created == 0 {
+        return Err(format!("降权启动失败 (Win32 error {last_err})"));
+    }
+    if pi.h_thread != 0 {
+        unsafe {
+            win32::CloseHandle(pi.h_thread);
+        }
+    }
+    Ok(ChildHandle::Win32 {
+        handle: Win32ProcessHandle(pi.h_process),
+        pid: pi.dw_process_id,
+    })
+}
+
+/// If a launcher stub exits shortly after handing off to a surviving process (e.g. Squirrel `claude.exe`),
+/// look up the live matching PID and return a tracked handle. Returns `None` if no matching process exists.
+pub fn adopt_running_ai_process(app: &CagedAppConfig) -> Option<TrackedCagedProcess> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let exe = resolve_launch_exe(app).ok()?;
+        let mut paths = vec![exe.clone()];
+        if app.kind == "claude_desktop" {
+            paths.extend(
+                firewall::discover_claude_desktop_exes()
+                    .into_iter()
+                    .filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("claude.exe"))),
+            );
+        }
+        let stem = exe.file_stem()?.to_string_lossy().into_owned();
+        let paths_env = paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        let script = r#"$ErrorActionPreference = 'SilentlyContinue'
+$targets = @($env:HOPWAY_LAUNCH_PATHS -split '\n' | ForEach-Object { [IO.Path]::GetFullPath($_) })
+$name = [IO.Path]::GetFileNameWithoutExtension($targets[0])
+$proc = Get-Process -Name ([System.Management.Automation.WildcardPattern]::Escape($name)) | Where-Object { $_.Path -and $targets -contains $_.Path } | Sort-Object StartTime -Descending | Select-Object -First 1
+if ($proc) { $proc.Id }"#;
+        let output = Command::new(firewall::powershell_exe())
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+            .env("HOPWAY_LAUNCH_PATHS", paths_env)
+            .env("HOPWAY_LAUNCH_STEM", stem)
+            .creation_flags(0x08000000)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let pid: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+        let h = unsafe {
+            win32::OpenProcess(win32::SYNCHRONIZE | win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        };
+        if h == 0 {
+            return None;
+        }
+        Some(TrackedCagedProcess {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            child: ChildHandle::Win32 {
+                handle: Win32ProcessHandle(h),
+                pid,
+            },
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[cfg(windows)]
+struct FocusWindowCtx {
+    target_pid: u32,
+    focused: bool,
+}
+
+#[cfg(windows)]
+extern "system" fn enum_focus_window_proc(hwnd: isize, lparam: isize) -> i32 {
+    unsafe {
+        let ctx = &mut *(lparam as *mut FocusWindowCtx);
+        if win32::IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        win32::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.target_pid {
+            if win32::IsIconic(hwnd) != 0 {
+                win32::ShowWindow(hwnd, win32::SW_RESTORE);
+            }
+            win32::SetForegroundWindow(hwnd);
+            ctx.focused = true;
+            return 0;
+        }
+    }
+    1
+}
+
+/// Focus a visible window belonging to an already-running caged app, or send an unelevated
+/// second-instance wakeup if the app is hidden in the system tray.
+pub fn focus_or_wake_caged_app(app: &CagedAppConfig, tracked_pid: u32, cage_port: u16) {
+    #[cfg(windows)]
+    {
+        let mut ctx = FocusWindowCtx {
+            target_pid: tracked_pid,
+            focused: false,
+        };
+        unsafe {
+            win32::EnumWindows(enum_focus_window_proc, (&mut ctx as *mut FocusWindowCtx) as isize);
+        }
+        if !ctx.focused {
+            if let Ok(exe) = resolve_launch_exe(app) {
+                let mut cmd = Command::new(&exe);
+                configure_proxy(&mut cmd, app, cage_port);
+                if firewall::is_elevated() {
+                    let _ = spawn_unelevated_from_shell(&mut cmd);
+                } else {
+                    let _ = cmd.spawn();
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, tracked_pid, cage_port);
     }
 }
 
@@ -560,9 +1156,23 @@ pub fn launch_caged_app(
         }
     }
 
+    #[cfg(windows)]
+    let child = if firewall::is_elevated() {
+        spawn_unelevated_from_shell(&mut cmd)
+            .or_else(|_| cmd.spawn().map(ChildHandle::Std))
+            .map_err(|e| format!("启动 {} 失败：{e}", app.name))?
+    } else {
+        cmd.spawn()
+            .map(ChildHandle::Std)
+            .map_err(|e| format!("启动 {} 失败：{e}", app.name))?
+    };
+
+    #[cfg(not(windows))]
     let child = cmd
         .spawn()
+        .map(ChildHandle::Std)
         .map_err(|e| format!("启动 {} 失败：{e}", app.name))?;
+
     let tracked = TrackedCagedProcess {
         app_id: app.id.clone(),
         app_name: app.name.clone(),
@@ -577,7 +1187,7 @@ pub fn terminate_caged_processes(tracked: &mut [TrackedCagedProcess]) -> usize {
     let mut closed = 0;
     for process in tracked {
         if !process.is_running() { continue; }
-        let pid = process.child.id().to_string();
+        let pid = process.pid().to_string();
         #[cfg(windows)]
         let result = {
             use std::os::windows::process::CommandExt;
@@ -617,9 +1227,53 @@ mod tests {
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
             assert!(args.contains(&"--proxy-server=http://127.0.0.1:23456"));
             assert!(args.contains(&"--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]"));
+            assert!(args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+            assert!(args.contains(&"--disable-quic"));
+            assert!(!args.iter().any(|a| a.starts_with("--host-resolver-rules=")));
             for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
                 assert!(cmd.get_envs().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == Some("http://127.0.0.1:23456".as_ref())));
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_line_quoting_roundtrips_complex_chromium_flags() {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn CommandLineToArgvW(lp_cmd_line: *const u16, p_num_args: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+
+        let program = r"C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\claude.exe";
+        let args = vec![
+            "--proxy-server=http://127.0.0.1:17899".to_owned(),
+            "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]".to_owned(),
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]".to_owned(),
+            "--lang=en-US".to_owned(),
+        ];
+        let cmdline = build_windows_command_line(program, &args);
+        let wide = to_wide_null(&cmdline);
+        let mut argc: i32 = 0;
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+        assert!(!argv.is_null());
+        let mut parsed = Vec::new();
+        unsafe {
+            for i in 0..argc {
+                let p = *argv.offset(i as isize);
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(p, len);
+                parsed.push(String::from_utf16_lossy(slice));
+            }
+            LocalFree(argv as *mut core::ffi::c_void);
+        }
+        assert_eq!(parsed[0], program);
+        assert_eq!(&parsed[1..], args.as_slice());
     }
 }

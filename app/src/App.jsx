@@ -14,6 +14,7 @@ import {
 import "flag-icons/css/flag-icons.min.css";
 import flagCountries from "flag-icons/country.json";
 import { CagedAppModal, CustomProxyModal, SubscriptionModal } from "./Modals.jsx";
+import { ObsidianDashboard } from "./ObsidianDashboard.jsx";
 import hopwayIconUrl from "./assets/hopway-icon.png";
 import {
   AddProfileMenuDialog, CheckupSheet, CoreLogsSheet, FirewallSheet,
@@ -66,6 +67,17 @@ const DEMO_OVERVIEW = {
     autoStartCore: true,
     startMinimized: false,
     showWidgetOnStart: true,
+    androidVpnMode: "ai_only",
+    androidAiPackages: [
+      "com.anthropic.claude",
+      "com.openai.chatgpt",
+      "com.google.android.apps.bard",
+      "ai.perplexity.app.android",
+      "ai.x.grok",
+      "com.quora.poe",
+      "com.microsoft.copilot",
+    ],
+    androidBypassPackages: [],
     cagedApps: [
       { id: "antigravity", name: "Antigravity", kind: "antigravity", exePath: "%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
       { id: "claude-desktop", name: "Claude Desktop", kind: "claude_desktop", exePath: "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe", injectChromiumFlags: true, lang: "en-US", timezone: "Asia/Tokyo" },
@@ -93,6 +105,8 @@ const DEMO_OVERVIEW = {
     appIcons: {},
     cleanBrowserPath: "msedge.exe", cleanBrowserName: "Microsoft Edge",
   },
+  platform: "windows",
+  androidAiApps: [],
   launchedCageAppIds: [],
   vergeImportAvailable: true,
   isElevated: true,
@@ -252,10 +266,14 @@ export function App() {
   const [toast, setToast] = useState("");
   const [maximized, setMaximized] = useState(false);
 
-  // Material You theme mode (default Light) & dynamic seed (default Ocean Blue)
-  const [themeMode, setThemeMode] = useState(() => localStorage.getItem(THEME_MODE_KEY) || "light");
-  const [seed, setSeed] = useState(() => localStorage.getItem(SEED_KEY) || "blue");
-  const [resolvedTheme, setResolvedTheme] = useState(() => resolveTheme(localStorage.getItem(THEME_MODE_KEY) || "light"));
+  // Midnight Emerald theme mode (default Dark) & dynamic seed (default Emerald)
+  const [themeMode, setThemeMode] = useState(() => localStorage.getItem(THEME_MODE_KEY) || "dark");
+  const [seed, setSeed] = useState(() => localStorage.getItem(SEED_KEY) || "emerald");
+  const [resolvedTheme, setResolvedTheme] = useState(() => resolveTheme(localStorage.getItem(THEME_MODE_KEY) || "dark"));
+
+  // Live Mihomo traffic telemetry & 56-point mirrored waveform history
+  const [traffic, setTraffic] = useState({ downloadBps: 0, uploadBps: 0, totalBytes: 0, activeConnections: 0 });
+  const [waveform, setWaveform] = useState(() => Array.from({ length: 56 }, () => ({ dl: 0, ul: 0 })));
 
   // Proxies search/filter & latency
   const [searchText, setSearchText] = useState("");
@@ -273,6 +291,9 @@ export function App() {
   const [logsSnap, setLogsSnap] = useState({ entries: [], filePath: "", fileBytes: 0, maxBytes: 1024 * 1024 });
   const [logLevelFilter, setLogLevelFilter] = useState("all");
   const [logSearch, setLogSearch] = useState("");
+  const [androidPkgInput, setAndroidPkgInput] = useState("");
+  const seedFileRef = useRef(null);
+  const isAndroid = overview.platform === "android";
 
   // Session uptime timer for FlClash Extended FAB
   const [startedAt, setStartedAt] = useState(() => Math.floor(Date.now() / 1000));
@@ -408,6 +429,23 @@ export function App() {
         invoke("get_logs").then((snap) => { if (!disposed) setLogsSnap(snap); }).catch(() => {});
       }
     }).then((u) => { if (disposed) u(); else unsubs.push(u); });
+    listen("hopway:traffic", (e) => {
+      if (!disposed && e.payload) {
+        const dl = Number(e.payload.downloadBps) || 0;
+        const ul = Number(e.payload.uploadBps) || 0;
+        setTraffic({
+          downloadBps: dl,
+          uploadBps: ul,
+          totalBytes: Number(e.payload.totalBytes) || 0,
+          activeConnections: Number(e.payload.activeConnections) || 0,
+        });
+        setWaveform((prev) => {
+          const next = prev.length >= 56 ? prev.slice(prev.length - 55) : prev.slice();
+          next.push({ dl, ul });
+          return next;
+        });
+      }
+    }).then((u) => { if (disposed) u(); else unsubs.push(u); });
     listen("hopway:relay-delay", (e) => {
       if (!disposed && e.payload?.name) {
         const { name, delay } = e.payload;
@@ -532,6 +570,40 @@ export function App() {
       setStartedAt(Math.floor(Date.now() / 1000));
       void runAction(() => invoke("start_core"), "内置 Mihomo 已启动");
     }
+  };
+
+  const handleImportSeedFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!native) {
+      showToast("预览模式：已导入配置种子");
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const b64 = btoa(bin);
+      await runAction(() => invoke("import_portable_seed", { bytesBase64: b64 }), "已导入便携配置种子（已使用本机密钥加密保存）");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleLaunchAndroidApp = (packageName) => {
+    if (!native) {
+      showToast(`预览模式：已安全打开 ${packageName}`);
+      return;
+    }
+    void runAction(async () => {
+      const msg = await invoke("launch_android_ai_app", { packageName });
+      showToast(msg);
+      return await invoke("get_overview");
+    }).catch(() => {});
   };
 
   const handleLaunchApp = (appId, url = null) => {
@@ -879,20 +951,25 @@ export function App() {
 
   // ===================== MAIN FLCLASH-STYLE MATERIAL 3 WINDOW =====================
   return (
-    <div className={`fc-window ${maximized ? "maximized" : ""}`} data-theme={resolvedTheme} data-seed={seed}>
+    <div className={`fc-window ${maximized ? "maximized" : ""} ${isAndroid ? "is-mobile" : ""}`} data-theme={resolvedTheme} data-seed={seed}>
       {/* Frameless Title Bar */}
-      <header className="fc-titlebar" onMouseDown={dragWindow}>
+      <header className="fc-titlebar" onMouseDown={isAndroid ? undefined : dragWindow}>
         <div className="fc-title-brand">
           <img className="fc-title-logo-img" src={hopwayIconUrl} alt="HopWay" draggable={false} />
           <span>HopWay</span>
-          {overview.isElevated && <span className="fc-admin-tag">管理员</span>}
+          {!isAndroid && overview.isElevated && <span className="fc-admin-tag">管理员</span>}
+          {isAndroid && <span className="fc-admin-tag">{overview.store.androidVpnMode === "ai_only" ? "AI 专属护航" : "全局分流"}</span>}
         </div>
         <div className="fc-win-controls">
           <button className="fc-win-btn" onClick={() => setActiveSheet("theme")} title="外观与主题"><IconPalette size={16} stroke={1.8} /></button>
-          <button className="fc-win-btn" onClick={() => native && invoke("show_widget")} title="显示悬浮窗"><IconLock size={15} stroke={1.85} /></button>
-          <button className="fc-win-btn" onClick={() => native && invoke("minimize_main")} title="最小化"><IconMinus size={15} stroke={1.85} /></button>
-          <button className="fc-win-btn" onClick={() => native && invoke("toggle_maximize_main").then(setMaximized)} title="最大化"><IconSquare size={13} stroke={1.85} /></button>
-          <button className="fc-win-btn close" onClick={() => native && invoke("hide_main")} title="隐藏到托盘"><IconX size={15} stroke={1.85} /></button>
+          {!isAndroid && (
+            <>
+              <button className="fc-win-btn" onClick={() => native && invoke("show_widget")} title="显示悬浮窗"><IconLock size={15} stroke={1.85} /></button>
+              <button className="fc-win-btn" onClick={() => native && invoke("minimize_main")} title="最小化"><IconMinus size={15} stroke={1.85} /></button>
+              <button className="fc-win-btn" onClick={() => native && invoke("toggle_maximize_main").then(setMaximized)} title="最大化"><IconSquare size={13} stroke={1.85} /></button>
+              <button className="fc-win-btn close" onClick={() => native && invoke("hide_main")} title="隐藏到托盘"><IconX size={15} stroke={1.85} /></button>
+            </>
+          )}
         </div>
       </header>
 
@@ -914,272 +991,64 @@ export function App() {
         </nav>
 
         {/* Main Content Stage */}
-        <main className="fc-stage">
-          {/* ==================== PAGE 1: DASHBOARD (BENTO) ==================== */}
+        <main className={`fc-stage ${page === "dashboard" ? "page-dashboard" : ""}`}>
+          {/* ==================== PAGE 1: DASHBOARD (OBSIDIAN RADAR HUD) ==================== */}
           {page === "dashboard" && (
             <>
-              <div className="fc-page-head">
-                <h1 className="fc-page-title">仪表盘</h1>
-              </div>
-
-              {overview.store.tunEnabled && !overview.isElevated && (
-                <div className="fc-alert warn">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <IconAlertTriangleFilled size={17} />
-                    <span>TUN 虚拟网卡已启用，但当前未以管理员身份运行（Codex / Antigravity 需提权接管）。</span>
-                  </div>
-                  <button
-                    className="fc-btn filled sm"
-                    disabled={busy}
-                    onClick={() => native && invoke("relaunch_as_admin", { enableTun: true }).catch((e) => showToast(String(e)))}
-                  >
-                    立即提权开启 TUN
-                  </button>
-                </div>
-              )}
-
-              {overview.gate.state !== "open" && (
-                <div className={`fc-alert ${overview.gate.state === "verifying" || overview.gate.state === "recovering" ? "warn" : "err"}`}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <IconAlertTriangleFilled size={17} />
-                    <span>{overview.gate.tripReason || "Net Cage 当前未放行，等待校验或配置。"}</span>
-                  </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    {overview.vergeImportAvailable && (!overview.store.activeExitRef || overview.store.relayNodes.length === 0) && (
-                      <button className="fc-btn filled sm" disabled={busy} onClick={() => native && runAction(() => invoke("import_from_clash_verge"), "已从 Clash Verge 导入配置")}>
-                        一键从 Clash Verge 导入
-                      </button>
-                    )}
-                    {overview.core.running && (
-                      <button className="fc-btn outlined sm" disabled={busy} onClick={() => native && runAction(() => invoke("probe_now"), "已触发立即验对")}>
-                        立即复检
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Bento Row 1: Hero Status + FlClash Outbound Mode */}
-              <div className="fc-bento-top">
-                <div className="fc-card">
-                  <div className="fc-card-title-row">
-                    <span className="fc-card-heading">
-                      <IconShieldCheck size={18} stroke={1.85} />
-                      <span>出口与 Net Cage 状态</span>
-                    </span>
-                    <span className={`fc-badge ${gateVis.cls}`}>
-                      <span className={`fc-dot ${gateVis.cls}`} />
-                      <span>{gateVis.label}</span>
-                    </span>
-                  </div>
-
-                  <div className="fc-ip-row">
-                    <span className="mono fc-ip-value">{overview.gate.state === "tripped" ? "BLOCKED" : pinnedDisplay}</span>
-                    <span className="fc-exit-tag">
-                      <Flag code={exitFlagCode} />
-                      <span>
-                        {overview.store.activeExitName || "未配置静态出口"}
-                        {overview.store.activeExitProtocol ? ` · ${overview.store.activeExitProtocol.toUpperCase()}` : ""}
-                      </span>
-                    </span>
-                  </div>
-
-                  <div className="fc-route-pills">
-                    <div className="fc-route-pill">
-                      <Flag code={activeRelayNode?.region} />
-                      <select
-                        value={overview.store.activeRelay || ""}
-                        onChange={(e) => handleSelectRelay(e.target.value)}
-                        disabled={overview.store.relayNodes.length === 0}
-                      >
-                        {overview.store.relayNodes.length === 0 && <option value="">请先添加中转订阅</option>}
-                        {overview.store.relayNodes.map((r) => (
-                          <option key={r.name} value={r.name}>
-                            {r.name}{delays[r.name] > 0 ? ` (${delays[r.name]} ms)` : ""}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <IconArrowRight size={15} stroke={1.85} style={{ color: "var(--m3-outline)" }} />
-                    <button className="fc-route-pill" onClick={() => { setPage("proxies"); setProxyTab("exit"); }}>
-                      <Flag code={exitFlagCode} />
-                      <span>{overview.store.activeExitName || "去添加出口"}</span>
-                    </button>
-                  </div>
-
-                  <div className="fc-trust-row">
-                    <span className={`fc-trust-item ${gateVis.cls}`}>
-                      <IconShieldCheck size={15} stroke={2} />
-                      <span>门卫{gateVis.label}</span>
-                    </span>
-                    <span className="fc-trust-item">{overview.gate.activeConnections} 条代理连接</span>
-                  </div>
-                </div>
-
-                {/* Iconic FlClash Vertical Radio Outbound Mode Card */}
-                <div className="fc-card">
-                  <div className="fc-card-heading">
-                    <IconArrowsShuffle size={18} stroke={1.85} />
-                    <span>出站模式</span>
-                  </div>
-                  <div className="fc-radio-list">
-                    {[
-                      ["rule", "规则（国内直连）"],
-                      ["global", "全局静态"],
-                      ["direct", "直连"],
-                    ].map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        className={`fc-radio-row ${overview.store.dailyMode === mode ? "active" : ""}`}
-                        onClick={() => handleDailyMode(mode)}
-                      >
-                        <span className="fc-radio-circle" />
-                        <span>{label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Bento Row 2: Caged Processes | Network Takeover | Core & Detection */}
-              <div className="fc-bento-bottom">
-                {/* Card 1: AI Cage Quick Launch */}
-                <div className="fc-card" style={{ justifyContent: "space-between" }}>
-                  <div className="fc-card-title-row">
-                    <span className="fc-card-heading">
-                      <IconLock size={18} stroke={1.85} />
-                      <span>AI Cage 快捷入口</span>
-                    </span>
-                    <button style={{ fontSize: 12, fontWeight: 600, color: "var(--m3-primary)" }} onClick={() => setPage("ai-cage")}>
-                      打开 AI Cage
-                    </button>
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div className="fc-row-item">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        <span className="fc-row-label" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Claude Desktop</span>
-                        <span className={`fc-badge sm ${claudeLaunched ? "ok" : "neutral"}`}>{claudeLaunched ? "本次已启动" : "待启动"}</span>
-                      </div>
-                      <button
-                        className={`fc-btn sm ${overview.gate.state === "open" ? "tonal" : "danger"}`}
-                        disabled={busy || overview.gate.state !== "open"}
-                        onClick={() => handleLaunchApp("claude-desktop")}
-                      >
-                        {overview.gate.state === "open" ? "安全启动" : "已熔断"}
-                      </button>
-                    </div>
-
-                    <div className="fc-row-item">
-                      <span className="fc-row-label">环境复测</span>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button
-                          className="fc-btn outlined sm"
-                          disabled={busy}
-                          onClick={() => handleLaunchApp("clean-browser", "https://ip.net.coffee/claude/")}
-                        >
-                          Claude
-                        </button>
-                        <button
-                          className="fc-btn outlined sm"
-                          disabled={busy}
-                          onClick={() => handleLaunchApp("clean-browser", "https://ip.net.coffee/gpt/codex.html")}
-                        >
-                          Codex
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Card 2: Network Takeover (TUN + System Proxy) */}
-                <div className="fc-card" style={{ justifyContent: "space-between" }}>
-                  <div className="fc-card-heading">
-                    <IconAdjustmentsHorizontal size={18} stroke={1.85} />
-                    <span>网络接管</span>
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div className="fc-row-item">
-                      <div>
-                        <div className="fc-row-label">TUN 虚拟网卡</div>
-                        <div className="fc-row-sub">
-                          {overview.store.tunEnabled && overview.isElevated ? "Antigravity / 终端已接管" : "Antigravity / 终端可用"}
-                        </div>
-                      </div>
-                      <button
-                        className={`fc-switch ${overview.store.tunEnabled && overview.isElevated ? "on" : ""}`}
-                        onClick={handleToggleTun}
-                        disabled={busy}
-                      >
-                        <span className="fc-switch-thumb">{overview.store.tunEnabled && overview.isElevated ? "✓" : ""}</span>
-                      </button>
-                    </div>
-
-                    <div className="fc-row-item">
-                      <div>
-                        <div className="fc-row-label">系统代理</div>
-                        <div className="fc-row-sub mono">127.0.0.1:{overview.store.dailyPort}</div>
-                      </div>
-                      <button
-                        className={`fc-switch ${overview.systemProxy.matchesHopway ? "on" : ""}`}
-                        onClick={handleToggleSysProxy}
-                        disabled={busy}
-                      >
-                        <span className="fc-switch-thumb">{overview.systemProxy.matchesHopway ? "✓" : ""}</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Card 3: Core & Detection (FlClash Tonal Surface Card) */}
-                <div className="fc-card tonal" style={{ justifyContent: "space-between" }}>
-                  <div className="fc-card-title-row">
-                    <span className="fc-card-heading">
-                      <IconCpu size={18} stroke={1.85} />
-                      <span>内核与检测</span>
-                    </span>
-                    <button className="fc-icon-btn" disabled={busy} onClick={() => native && runAction(() => invoke("probe_now"), "已触发出口检测")} title="立即检测">
-                      <IconRefresh size={17} stroke={1.85} className={busy ? "spin" : ""} />
-                    </button>
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 700 }}>
-                      <span className={`fc-dot ${overview.core.running ? "ok" : "err"}`} />
-                      <span>mihomo · {overview.core.running ? "运行中" : "已停止"}</span>
-                    </div>
-                    <div className="fc-row-item" style={{ minHeight: 24 }}>
-                      <span style={{ fontSize: 13, color: "var(--m3-on-surface-variant)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {activeRelayNode?.name || "未选中转"}
-                      </span>
-                      <span className={`mono ${activeDelay ? (activeDelay < 120 ? "fc-delay-ok" : "fc-delay-warn") : "fc-delay-muted"}`} style={{ fontSize: 13, fontWeight: 700 }}>
-                        {activeDelay ? `${activeDelay} ms` : `${overview.gate.activeConnections} 连接`}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Iconic FlClash Bottom-Right Extended Session Timer FAB */}
-              <button
-                className={`fc-fab-extended ${overview.core.running ? "" : "primary"}`}
-                disabled={busy}
-                onClick={handleToggleCore}
-                title={overview.core.running ? "点击停止内置 Mihomo 内核" : "点击启动内置 Mihomo 内核"}
-              >
-                {overview.core.running ? (
-                  <>
-                    <IconPlayerPauseFilled size={18} />
-                    <span className="mono">{fmtUptime(uptimeSecs)}</span>
-                  </>
-                ) : (
-                  <>
-                    <IconPlayerPlayFilled size={18} />
-                    <span>启动核心</span>
-                  </>
-                )}
-              </button>
+              <input
+                ref={seedFileRef}
+                type="file"
+                accept=".dat"
+                style={{ display: "none" }}
+                onChange={handleImportSeedFile}
+              />
+              <ObsidianDashboard
+                overview={overview}
+                isAndroid={isAndroid}
+                busy={busy}
+                pinnedDisplay={pinnedDisplay}
+                exitFlagCode={exitFlagCode}
+                activeRelayNode={activeRelayNode}
+                activeDelay={activeDelay}
+                delays={delays}
+                uptimeSecs={uptimeSecs}
+                fmtUptime={fmtUptime}
+                traffic={traffic}
+                waveform={waveform}
+                claudeLaunched={claudeLaunched}
+                Flag={Flag}
+                onSelectRelay={handleSelectRelay}
+                onDailyMode={handleDailyMode}
+                onToggleTun={handleToggleTun}
+                onToggleCore={handleToggleCore}
+                onProbeNow={() => native && runAction(() => invoke("probe_now"), "已触发立即验对")}
+                onDrillTrip={() => native && runAction(() => invoke("drill_trip"), "已触发 Fail-Closed 熔断演练")}
+                onRefreshSubs={() =>
+                  native &&
+                  runAction(async () => {
+                    await invoke("refresh_all_subscriptions");
+                    if (overview.core.running) {
+                      await invoke("probe_now");
+                    }
+                  }, "已同步订阅并复检出口")
+                }
+                onNavigate={(nextPage, nextProxyTab) => {
+                  setPage(nextPage);
+                  if (nextProxyTab) setProxyTab(nextProxyTab);
+                }}
+                onLaunchApp={handleLaunchApp}
+                onLaunchAndroidApp={handleLaunchAndroidApp}
+                onImportSeedClick={() => seedFileRef.current?.click()}
+                onImportVerge={() => native && runAction(() => invoke("import_from_clash_verge"), "已从 Clash Verge 导入配置")}
+                onRelaunchAdmin={() => native && invoke("relaunch_as_admin", { enableTun: true }).catch((e) => showToast(String(e)))}
+                onToggleAndroidVpnMode={() => {
+                  const next = (overview.store.androidVpnMode || "ai_only") === "ai_only" ? "global" : "ai_only";
+                  void runAction(
+                    () => invoke("update_settings", { patch: { androidVpnMode: next } }),
+                    next === "ai_only" ? "已切换为「AI 专属护航」" : "已切换为「全局智能分流」"
+                  );
+                }}
+              />
             </>
           )}
 
@@ -1456,7 +1325,137 @@ export function App() {
           )}
 
           {/* ==================== PAGE 2.5: AI CAGE (ANTIGRAVITY / CLAUDE / CODEX) ==================== */}
-          {page === "ai-cage" && (() => {
+          {page === "ai-cage" && isAndroid && (() => {
+            const mode = overview.store.androidVpnMode || "ai_only";
+            const blocked = !overview.core.running || overview.gate.state !== "open";
+            const aiAppsList = overview.androidAiApps || [];
+            const enabledPkgs = overview.store.androidAiPackages || [];
+            const togglePkg = (pkg) => {
+              const next = enabledPkgs.includes(pkg)
+                ? enabledPkgs.filter((p) => p !== pkg)
+                : [...enabledPkgs, pkg];
+              if (!native) return;
+              void runAction(() => invoke("update_settings", { patch: { androidAiPackages: next } }), "已更新分应用 AI 护航列表");
+            };
+            const addCustomPkg = () => {
+              const trimmed = androidPkgInput.trim();
+              if (!trimmed || !trimmed.includes(".")) {
+                showToast("请输入有效的 Android 应用包名，例如 com.anthropic.claude");
+                return;
+              }
+              if (enabledPkgs.includes(trimmed)) {
+                setAndroidPkgInput("");
+                return;
+              }
+              const next = [...enabledPkgs, trimmed];
+              setAndroidPkgInput("");
+              if (native) {
+                void runAction(() => invoke("update_settings", { patch: { androidAiPackages: next } }), `已加入 ${trimmed}`);
+              }
+            };
+
+            return (
+              <>
+                <div className="fc-page-head">
+                  <h1 className="fc-page-title">AI Cage</h1>
+                  <button
+                    className="fc-btn outlined sm"
+                    disabled={busy || !overview.core.running}
+                    onClick={() => native && runAction(() => invoke("drill_trip"), "已触发熔断演练：TUN 闸门已切回 REJECT 并断开现存连接")}
+                  >
+                    演练熔断
+                  </button>
+                </div>
+
+                <div className="fc-card tonal" style={{ padding: "14px 16px", marginBottom: 14, gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Flag code={exitFlagCode} />
+                      <span style={{ fontSize: 14, fontWeight: 700 }}>
+                        静态出口：<span className="mono">{overview.gate.state === "tripped" ? "BLOCKED" : pinnedDisplay}</span>
+                      </span>
+                      <span className={`fc-badge sm ${gateVis.cls}`}>{gateVis.label}</span>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      className={`fc-btn sm ${mode === "ai_only" ? "filled" : "outlined"}`}
+                      disabled={busy}
+                      onClick={() => native && runAction(() => invoke("update_settings", { patch: { androidVpnMode: "ai_only" } }), "已切为 AI 专属护航（微信/银行原生直连）")}
+                    >
+                      🎯 AI 专属护航
+                    </button>
+                    <button
+                      className={`fc-btn sm ${mode === "global" ? "filled" : "outlined"}`}
+                      disabled={busy}
+                      onClick={() => native && runAction(() => invoke("update_settings", { patch: { androidVpnMode: "global" } }), "已切为全局智能分流（国内直连）")}
+                    >
+                      🌐 全局智能分流
+                    </button>
+                  </div>
+                  <p className="m3-muted" style={{ margin: 0, fontSize: 12 }}>
+                    {mode === "ai_only"
+                      ? "仅以下已勾选的 AI 应用进入 VPN 并锁死静态出口，微信/支付宝/银行/摄像头完全绕过 VPN，省电且零风控弹窗。"
+                      : "全机海外流量走 HopWay，国内流量走直连，AI 应用与域名依然强制锁死静态出口并受门卫 REJECT 硬熔断保护。"}
+                  </p>
+                </div>
+
+                <div className="fc-ai-grid" style={{ marginBottom: 16 }}>
+                  {aiAppsList.map((app) => (
+                    <div key={app.packageName} className={`fc-ai-card ${app.enabled && app.installed && !blocked ? "managed" : ""}`}>
+                      <div className="fc-ai-head" style={{ justifyContent: "space-between" }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="fc-ai-name">{app.label}</div>
+                          <div className="fc-ai-sub mono" style={{ fontSize: 11 }}>{app.packageName}</div>
+                        </div>
+                        <button
+                          className={`fc-switch ${app.enabled ? "on" : ""}`}
+                          disabled={busy}
+                          onClick={() => togglePkg(app.packageName)}
+                        >
+                          <span className="fc-switch-thumb">{app.enabled ? "✓" : ""}</span>
+                        </button>
+                      </div>
+                      <div className="fc-ai-badges">
+                        <span className={`fc-badge sm ${app.installed ? "ok" : "neutral"}`}>
+                          {app.installed ? "已安装" : "未安装"}
+                        </span>
+                        {app.enabled && (
+                          <span className="fc-badge sm ok">已纳入铁笼</span>
+                        )}
+                      </div>
+                      <div className="fc-ai-foot">
+                        <button
+                          className={`fc-btn sm ${blocked ? "tonal" : "filled"}`}
+                          disabled={busy || blocked || !app.installed}
+                          onClick={() => handleLaunchAndroidApp(app.packageName)}
+                        >
+                          <IconExternalLink size={15} stroke={2} />
+                          <span>{blocked ? gateVis.label : app.installed ? "安全打开 App" : "未安装"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="fc-card" style={{ padding: 14, gap: 8, marginBottom: 20 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>添加自定义应用包名</div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="m3-input mono"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={androidPkgInput}
+                      onChange={(e) => setAndroidPkgInput(e.target.value)}
+                      placeholder="如 com.android.chrome"
+                    />
+                    <button className="fc-btn filled sm" disabled={busy} onClick={addCustomPkg}>添加</button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+
+          {page === "ai-cage" && !isAndroid && (() => {
             const AI_META = {
               antigravity: {
                 tag: "AG",
@@ -1860,6 +1859,16 @@ export function App() {
                         <span>{refreshingSubId === "all" ? "更新中..." : "全部更新"}</span>
                       </button>
                     )}
+                    <input
+                      ref={seedFileRef}
+                      type="file"
+                      accept=".dat"
+                      style={{ display: "none" }}
+                      onChange={handleImportSeedFile}
+                    />
+                    <button className="fc-btn outlined sm" disabled={busy} onClick={() => seedFileRef.current?.click()}>
+                      导入种子 (.dat)
+                    </button>
                     {overview.vergeImportAvailable && (
                       <button className="fc-btn outlined sm" disabled={busy} onClick={() => native && runAction(() => invoke("import_from_clash_verge"), "已从 Clash Verge 导入配置")}>
                         Clash Verge 导入

@@ -33,7 +33,11 @@ pub fn is_elevated() -> bool {
                 })
                 .unwrap_or(false)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
+        {
+            true
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
         {
             Command::new("/usr/bin/id")
                 .arg("-u")

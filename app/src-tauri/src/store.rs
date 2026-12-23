@@ -167,11 +167,24 @@ pub struct HopWayConfig {
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub show_widget_on_start: bool,
+    #[serde(default = "default_android_vpn_mode")]
+    pub android_vpn_mode: String,
+    #[serde(default = "default_android_ai_packages")]
+    pub android_ai_packages: Vec<String>,
+    #[serde(default)]
+    pub android_bypass_packages: Vec<String>,
     #[serde(default = "default_caged_apps")]
     pub caged_apps: Vec<CagedAppConfig>,
 }
 
 fn default_true() -> bool { true }
+fn default_android_vpn_mode() -> String { "ai_only".into() }
+fn default_android_ai_packages() -> Vec<String> {
+    crate::android_bridge::DEFAULT_ANDROID_AI_PACKAGES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
 fn default_cage_port() -> u16 { 17899 }
 fn default_mihomo_cage_port() -> u16 { 17891 }
 fn default_daily_port() -> u16 { 7897 }
@@ -288,6 +301,9 @@ impl Default for HopWayConfig {
             auto_start_core: true,
             start_minimized: false,
             show_widget_on_start: true,
+            android_vpn_mode: default_android_vpn_mode(),
+            android_ai_packages: default_android_ai_packages(),
+            android_bypass_packages: Vec::new(),
             caged_apps: default_caged_apps(),
         }
     }
@@ -359,6 +375,9 @@ pub struct StoreView {
     pub auto_start_core: bool,
     pub start_minimized: bool,
     pub show_widget_on_start: bool,
+    pub android_vpn_mode: String,
+    pub android_ai_packages: Vec<String>,
+    pub android_bypass_packages: Vec<String>,
     pub caged_apps: Vec<CagedAppConfig>,
 }
 
@@ -421,6 +440,9 @@ pub struct SettingsPatch {
     pub auto_start_core: Option<bool>,
     pub start_minimized: Option<bool>,
     pub show_widget_on_start: Option<bool>,
+    pub android_vpn_mode: Option<String>,
+    pub android_ai_packages: Option<Vec<String>>,
+    pub android_bypass_packages: Option<Vec<String>>,
 }
 
 // ---------------- Helpers ----------------
@@ -503,14 +525,12 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-/// macOS / Unix local vault encryption backed by macOS Keychain master key (`com.kuaige.hopway.vault`).
+/// macOS / Android / Unix local vault encryption backed by Keychain (macOS) or random per-install key file.
 #[cfg(not(windows))]
-fn vault_master_key() -> Result<[u8; 32], String> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-
+fn vault_master_key(vault_dir: Option<&Path>) -> Result<[u8; 32], String> {
     #[cfg(target_os = "macos")]
     {
+        use base64::Engine;
         if let Ok(out) = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-a", "hopway", "-s", "com.kuaige.hopway.vault", "-w"])
             .stdin(Stdio::null())
@@ -548,7 +568,34 @@ fn vault_master_key() -> Result<[u8; 32], String> {
         }
     }
 
+    // Android / Unix per-install random 32-byte key stored inside private app_data_dir
+    if let Some(dir) = vault_dir {
+        let key_path = dir.join(".hopway-vault.key");
+        if let Ok(existing) = fs::read(&key_path) {
+            if existing.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&existing);
+                return Ok(key);
+            }
+        }
+        let _ = fs::create_dir_all(dir);
+        let mut raw_key = [0u8; 32];
+        raw_key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        raw_key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+            if tmp.write_all(&raw_key).is_ok() && tmp.persist(&key_path).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(raw_key);
+            }
+        }
+    }
+
     // Fallback (headless CI or locked keychain): deterministic per-user key derived from HOME + salt
+    use sha2::{Digest, Sha256};
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let mut h = Sha256::new();
     h.update(b"hopway-vault-v2:");
@@ -560,10 +607,10 @@ fn vault_master_key() -> Result<[u8; 32], String> {
 }
 
 #[cfg(not(windows))]
-fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+fn protect(data: &[u8], encrypt: bool, vault_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
     const MAGIC: &[u8; 4] = b"HWK1";
-    let key = vault_master_key()?;
+    let key = vault_master_key(vault_dir)?;
 
     let apply_stream = |buf: &[u8], nonce: &[u8; 16]| -> Vec<u8> {
         let mut out = Vec::with_capacity(buf.len());
@@ -617,14 +664,7 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-pub fn load(path: &Path) -> Result<HopWayConfig, String> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HopWayConfig::default()),
-        Err(_) => return Err("无法读取 HopWay 配置文件".into()),
-    };
-    let plain = protect(&bytes, false)?;
-    let mut cfg: HopWayConfig = serde_json::from_slice(&plain).map_err(|_| "HopWay 配置文件格式无效")?;
+fn normalize_loaded_config(mut cfg: HopWayConfig) -> HopWayConfig {
     if cfg.caged_apps.is_empty() {
         cfg.caged_apps = default_caged_apps();
     } else {
@@ -647,20 +687,238 @@ pub fn load(path: &Path) -> Result<HopWayConfig, String> {
         sub.proxies.retain(|p| node_name(p).map(|n| !is_info_placeholder(n)).unwrap_or(false));
     }
     cfg.reconcile_selections();
-    Ok(cfg)
+    cfg
+}
+
+pub fn load(path: &Path) -> Result<HopWayConfig, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HopWayConfig::default()),
+        Err(_) => return Err("无法读取 HopWay 配置文件".into()),
+    };
+    #[cfg(windows)]
+    let plain = protect(&bytes, false)?;
+    #[cfg(not(windows))]
+    let plain = protect(&bytes, false, path.parent())?;
+    let cfg: HopWayConfig = serde_json::from_slice(&plain).map_err(|_| "HopWay 配置文件格式无效")?;
+    Ok(normalize_loaded_config(cfg))
 }
 
 pub fn save(path: &Path, cfg: &HopWayConfig) -> Result<(), String> {
     let plain = serde_json::to_vec(cfg).map_err(|_| "无法序列化配置")?;
-    let encrypted = protect(&plain, true)?;
     let parent = path.parent().ok_or("无法定位配置目录")?;
     fs::create_dir_all(parent).map_err(|_| "无法创建配置目录")?;
+    #[cfg(windows)]
+    let encrypted = protect(&plain, true)?;
+    #[cfg(not(windows))]
+    let encrypted = protect(&plain, true, Some(parent))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| "无法写入临时配置")?;
     temp.write_all(&encrypted)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "无法刷写配置")?;
     temp.persist(path).map_err(|_| "保存配置失败，请重试")?;
     Ok(())
+}
+
+/// Cross-machine authenticated encryption for portable bundle seeds (`config/hopway-seed.dat`).
+/// Allows packaging HopWay with a ready-to-run config for another machine where Windows DPAPI
+/// (per-user SID) cannot decrypt the source machine's `hopway-v2.dat` directly.
+pub fn protect_portable(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    const MAGIC: &[u8; 4] = b"HWP1";
+
+    let key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(b"hopway-portable-seed-v1:com.kuaige.hopway");
+        let d = h.finalize();
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&d);
+        k
+    };
+
+    let apply_stream = |buf: &[u8], nonce: &[u8; 16]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(buf.len());
+        for (blk_idx, chunk) in buf.chunks(32).enumerate() {
+            let mut h = Sha256::new();
+            h.update(key);
+            h.update(nonce);
+            h.update((blk_idx as u64).to_be_bytes());
+            let pad = h.finalize();
+            for (i, b) in chunk.iter().enumerate() {
+                out.push(b ^ pad[i]);
+            }
+        }
+        out
+    };
+    let compute_mac = |nonce: &[u8; 16], cipher: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"portable-mac:");
+        h.update(key);
+        h.update(nonce);
+        h.update(cipher);
+        let d = h.finalize();
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&d);
+        tag
+    };
+
+    if encrypt {
+        let nonce = *uuid::Uuid::new_v4().as_bytes();
+        let cipher = apply_stream(data, &nonce);
+        let tag = compute_mac(&nonce, &cipher);
+        let mut out = Vec::with_capacity(4 + 16 + 32 + cipher.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&cipher);
+        Ok(out)
+    } else {
+        if data.len() < 4 + 16 + 32 || &data[..4] != MAGIC {
+            return Err("便携配置种子格式不匹配".into());
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&data[4..20]);
+        let expected_tag = &data[20..52];
+        let cipher = &data[52..];
+        let actual_tag = compute_mac(&nonce, cipher);
+        if expected_tag != actual_tag.as_slice() {
+            return Err("便携配置种子完整性校验失败".into());
+        }
+        Ok(apply_stream(cipher, &nonce))
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn generalize_user_env_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('%') {
+        return trimmed.to_owned();
+    }
+    for (env_key, placeholder) in [("LOCALAPPDATA", "%LOCALAPPDATA%"), ("APPDATA", "%APPDATA%")] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let prefix = val.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+            if !prefix.is_empty() && trimmed.len() > prefix.len() {
+                let head = &trimmed[..prefix.len()];
+                let next = trimmed.as_bytes().get(prefix.len()).copied();
+                if head.eq_ignore_ascii_case(&prefix) && matches!(next, Some(b'\\') | Some(b'/')) {
+                    return format!("{placeholder}{}", &trimmed[prefix.len()..]);
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Export a sanitized, cross-machine portable seed file (`config/hopway-seed.dat`).
+pub fn export_portable_seed(cfg: &HopWayConfig, out_path: &Path) -> Result<(), String> {
+    let mut portable = cfg.clone();
+    // Let the target machine use its own bundled `core/mihomo.exe` rather than a host-specific absolute path
+    portable.core_binary_override = None;
+    for app in &mut portable.caged_apps {
+        app.exe_path = generalize_user_env_path(&app.exe_path);
+    }
+    portable.reconcile_selections();
+
+    let plain = serde_json::to_vec(&portable).map_err(|_| "无法序列化便携配置")?;
+    let encrypted = protect_portable(&plain, true)?;
+    let parent = out_path.parent().ok_or("无法定位便携配置输出目录")?;
+    fs::create_dir_all(parent).map_err(|_| "无法创建便携配置输出目录")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| "无法写入临时便携配置")?;
+    temp.write_all(&encrypted)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "无法刷写便携配置")?;
+    temp.persist(out_path).map_err(|_| "保存便携配置种子失败")?;
+    Ok(())
+}
+
+/// Import `config/hopway-seed.dat` (or `hopway-seed.dat`) from `bundle_dir` once per unique seed digest,
+/// re-encrypting it with the target machine's own OS vault (`hopway-v2.dat`).
+pub fn seed_bundled_config_from_dir(bundle_dir: &Path, app_data_dir: &Path, cfg_path: &Path) -> bool {
+    let seed_path = [
+        bundle_dir.join("config").join("hopway-seed.dat"),
+        bundle_dir.join("hopway-seed.dat"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let Some(seed_path) = seed_path else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(&seed_path) else {
+        return false;
+    };
+    let digest = sha256_hex(&bytes);
+    let marker_path = app_data_dir.join("applied-seed.sha256");
+    let already_applied = fs::read_to_string(&marker_path)
+        .map(|s| s.trim() == digest)
+        .unwrap_or(false);
+    let existing_ok = cfg_path.is_file() && load(cfg_path).is_ok();
+    if already_applied && existing_ok {
+        return false;
+    }
+
+    let Ok(plain) = protect_portable(&bytes, false) else {
+        return false;
+    };
+    let Ok(raw_cfg) = serde_json::from_slice::<HopWayConfig>(&plain) else {
+        return false;
+    };
+    let mut seeded = normalize_loaded_config(raw_cfg);
+    if let Some(ov) = seeded.core_binary_override.as_deref().map(str::trim) {
+        if ov.is_empty() || !Path::new(ov).is_file() {
+            seeded.core_binary_override = None;
+        }
+    }
+
+    let _ = fs::create_dir_all(app_data_dir);
+    if cfg_path.is_file() {
+        let _ = fs::copy(cfg_path, app_data_dir.join("hopway-v2.bak.dat"));
+    }
+    if save(cfg_path, &seeded).is_ok() {
+        let _ = fs::write(&marker_path, format!("{digest}\n"));
+        true
+    } else {
+        false
+    }
+}
+
+/// Decrypt an in-memory portable seed (`hopway-seed.dat`), re-encrypt it with the local OS vault,
+/// and mark its SHA-256 digest as applied.
+pub fn decode_and_apply_portable_seed(bytes: &[u8], app_data_dir: &Path, cfg_path: &Path) -> Result<HopWayConfig, String> {
+    let digest = sha256_hex(bytes);
+    let plain = protect_portable(bytes, false)?;
+    let raw_cfg: HopWayConfig = serde_json::from_slice(&plain).map_err(|_| "便携配置种子内容无效")?;
+    let mut seeded = normalize_loaded_config(raw_cfg);
+    if let Some(ov) = seeded.core_binary_override.as_deref().map(str::trim) {
+        if ov.is_empty() || !Path::new(ov).is_file() {
+            seeded.core_binary_override = None;
+        }
+    }
+    let _ = fs::create_dir_all(app_data_dir);
+    if cfg_path.is_file() {
+        let _ = fs::copy(cfg_path, app_data_dir.join("hopway-v2.bak.dat"));
+    }
+    save(cfg_path, &seeded)?;
+    let _ = fs::write(app_data_dir.join("applied-seed.sha256"), format!("{digest}\n"));
+    Ok(seeded)
+}
+
+/// Check next to `HopWay.exe` for a bundled `config/hopway-seed.dat` and auto-import on first launch.
+pub fn seed_bundled_config(app_data_dir: &Path, cfg_path: &Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(parent) = exe.parent() else { return false };
+    seed_bundled_config_from_dir(parent, app_data_dir, cfg_path)
 }
 
 /// Parse Clash YAML (`proxies:`) OR Base64/plain share link list.
@@ -742,89 +1000,111 @@ pub fn parse_subscription_userinfo(headers_text: &str) -> Option<SubscriptionUse
     if any { Some(info) } else { None }
 }
 
-/// Download subscription via system curl (URL passed on stdin, never in process argv).
+/// Download subscription via Android `HttpURLConnection` bridge on Android, or system `curl` on desktop.
 pub fn fetch_subscription_once(raw_url: &str, proxy_port: Option<u16>, custom_ua: Option<&str>) -> Result<FetchedSubscription, String> {
     let parsed = url::Url::parse(raw_url.trim()).map_err(|_| "订阅地址无效")?;
     if !["http", "https"].contains(&parsed.scheme()) || parsed.host_str().is_none() {
         return Err("订阅地址必须以 http:// 或 https:// 开头".into());
     }
-    let encoded = parsed.as_str().replace('\\', "\\\\").replace('"', "\\\"");
     let ua_clean = custom_ua
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .unwrap_or("FlClash/0.8.80 clash-verge/v2.2.3 mihomo/1.19");
-    let ua_encoded = ua_clean.replace('\\', "\\\\").replace('"', "\\\"");
 
-    #[cfg(windows)]
-    let curl = {
-        let system = std::env::var_os("SystemRoot").ok_or("无法启动订阅下载")?;
-        Path::new(&system).join("System32").join("curl.exe")
-    };
-    #[cfg(not(windows))]
-    let curl = std::path::PathBuf::from("/usr/bin/curl");
-
-    let hdr_path = std::env::temp_dir().join(format!("hopway-sub-hdr-{}.txt", uuid::Uuid::new_v4().simple()));
-    let mut args = vec![
-        "--silent".to_string(),
-        "--fail".to_string(),
-        "--location".to_string(),
-        "--proto".to_string(),
-        "=http,https".to_string(),
-        "--proto-redir".to_string(),
-        "=http,https".to_string(),
-        "--connect-timeout".to_string(),
-        "8".to_string(),
-        "--max-time".to_string(),
-        "15".to_string(),
-        "--max-filesize".to_string(),
-        MAX_DOWNLOAD.to_string(),
-        "--dump-header".to_string(),
-        hdr_path.to_string_lossy().to_string(),
-        "--config".to_string(),
-        "-".to_string(),
-    ];
-    if let Some(port) = proxy_port {
-        args.push("--proxy".to_string());
-        args.push(format!("http://127.0.0.1:{port}"));
-    } else {
-        args.push("--noproxy".to_string());
-        args.push("*".to_string());
-    }
-    let mut cmd = Command::new(curl);
-    cmd.args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
+    #[cfg(target_os = "android")]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+        let (status, headers_text, body) = crate::android_bridge::http_get(
+            parsed.as_str(),
+            proxy_port,
+            Some(ua_clean),
+            8000,
+            15000,
+            MAX_DOWNLOAD as usize,
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!("订阅下载失败 (HTTP {status})"));
+        }
+        let proxies = parse_subscription(&body)?;
+        let sub_info = parse_subscription_userinfo(&headers_text);
+        return Ok(FetchedSubscription { proxies, sub_info });
     }
-    let mut child = cmd.spawn().map_err(|_| "无法启动订阅下载")?;
-    let input = format!("url = \"{encoded}\"\nuser-agent = \"{ua_encoded}\"\n");
-    if child.stdin.take().ok_or("无法启动订阅下载")?.write_all(input.as_bytes()).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let encoded = parsed.as_str().replace('\\', "\\\\").replace('"', "\\\"");
+        let ua_encoded = ua_clean.replace('\\', "\\\\").replace('"', "\\\"");
+
+        #[cfg(windows)]
+        let curl = {
+            let system = std::env::var_os("SystemRoot").ok_or("无法启动订阅下载")?;
+            Path::new(&system).join("System32").join("curl.exe")
+        };
+        #[cfg(not(windows))]
+        let curl = std::path::PathBuf::from("/usr/bin/curl");
+
+        let hdr_path = std::env::temp_dir().join(format!("hopway-sub-hdr-{}.txt", uuid::Uuid::new_v4().simple()));
+        let mut args = vec![
+            "--silent".to_string(),
+            "--fail".to_string(),
+            "--location".to_string(),
+            "--proto".to_string(),
+            "=http,https".to_string(),
+            "--proto-redir".to_string(),
+            "=http,https".to_string(),
+            "--connect-timeout".to_string(),
+            "8".to_string(),
+            "--max-time".to_string(),
+            "15".to_string(),
+            "--max-filesize".to_string(),
+            MAX_DOWNLOAD.to_string(),
+            "--dump-header".to_string(),
+            hdr_path.to_string_lossy().to_string(),
+            "--config".to_string(),
+            "-".to_string(),
+        ];
+        if let Some(port) = proxy_port {
+            args.push("--proxy".to_string());
+            args.push(format!("http://127.0.0.1:{port}"));
+        } else {
+            args.push("--noproxy".to_string());
+            args.push("*".to_string());
+        }
+        let mut cmd = Command::new(curl);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child = cmd.spawn().map_err(|_| "无法启动订阅下载")?;
+        let input = format!("url = \"{encoded}\"\nuser-agent = \"{ua_encoded}\"\n");
+        if child.stdin.take().ok_or("无法启动订阅下载")?.write_all(input.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&hdr_path);
+            return Err("订阅下载失败".into());
+        }
+        let mut body = Vec::new();
+        let res = child.stdout.take().ok_or("无法读取订阅")?.take(MAX_DOWNLOAD + 1).read_to_end(&mut body);
+        if res.is_err() || body.len() as u64 > MAX_DOWNLOAD {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&hdr_path);
+            return Err("订阅下载失败或内容过大".into());
+        }
+        let status = child.wait().map_err(|_| "订阅下载失败")?;
+        let headers_text = fs::read_to_string(&hdr_path).unwrap_or_default();
         let _ = fs::remove_file(&hdr_path);
-        return Err("订阅下载失败".into());
+        if !status.success() {
+            return Err("订阅下载失败，请检查地址和网络".into());
+        }
+        let proxies = parse_subscription(&body)?;
+        let sub_info = parse_subscription_userinfo(&headers_text);
+        Ok(FetchedSubscription { proxies, sub_info })
     }
-    let mut body = Vec::new();
-    let res = child.stdout.take().ok_or("无法读取订阅")?.take(MAX_DOWNLOAD + 1).read_to_end(&mut body);
-    if res.is_err() || body.len() as u64 > MAX_DOWNLOAD {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(&hdr_path);
-        return Err("订阅下载失败或内容过大".into());
-    }
-    let status = child.wait().map_err(|_| "订阅下载失败")?;
-    let headers_text = fs::read_to_string(&hdr_path).unwrap_or_default();
-    let _ = fs::remove_file(&hdr_path);
-    if !status.success() {
-        return Err("订阅下载失败，请检查地址和网络".into());
-    }
-    let proxies = parse_subscription(&body)?;
-    let sub_info = parse_subscription_userinfo(&headers_text);
-    Ok(FetchedSubscription { proxies, sub_info })
 }
 
 /// FlClash-style smart subscription fetch: tries preferred route (direct or proxy),
@@ -1284,6 +1564,9 @@ impl HopWayConfig {
             auto_start_core: self.auto_start_core,
             start_minimized: self.start_minimized,
             show_widget_on_start: self.show_widget_on_start,
+            android_vpn_mode: self.android_vpn_mode.clone(),
+            android_ai_packages: self.android_ai_packages.clone(),
+            android_bypass_packages: self.android_bypass_packages.clone(),
             caged_apps: self.caged_apps.clone(),
         }
     }
@@ -1346,5 +1629,50 @@ mod tests {
         assert_eq!(info.download, 2147483648);
         assert_eq!(info.total, 107374182400);
         assert_eq!(info.expire, Some(1797206400));
+    }
+
+    #[test]
+    fn portable_seed_roundtrips_once_without_overwriting_subsequent_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_dir = tmp.path().join("bundle");
+        let data_dir = tmp.path().join("appdata");
+        let cfg_path = data_dir.join("hopway-v2.dat");
+        let seed_path = bundle_dir.join("config").join("hopway-seed.dat");
+
+        let mut src = HopWayConfig::default();
+        let relay_nodes = parse_subscription(b"proxies:\n  - {name: 'HK-01', type: vless, server: r.example.com, port: 443, uuid: u1}\n").unwrap();
+        src.upsert_subscription("relay", None, "RelaySub".into(), "https://sub.example.com/a".into(), relay_nodes).unwrap();
+        src.upsert_custom_proxy(&CustomProxyInput {
+            id: None,
+            hop: "exit".into(),
+            name: "TokyoStatic".into(),
+            raw_config: "198.51.100.7:10808:u:p".into(),
+            protocol: String::new(),
+            server: String::new(),
+            port: None,
+            username: String::new(),
+            password: String::new(),
+        }).unwrap();
+        src.tun_enabled = true;
+        src.core_binary_override = Some("C:\\nonexistent\\verge-mihomo.exe".into());
+
+        export_portable_seed(&src, &seed_path).unwrap();
+        let raw_seed = fs::read(&seed_path).unwrap();
+        assert!(&raw_seed[..4] == b"HWP1");
+        assert!(!String::from_utf8_lossy(&raw_seed).contains("sub.example.com"));
+
+        // First launch on target machine imports seed into OS-encrypted hopway-v2.dat
+        assert!(seed_bundled_config_from_dir(&bundle_dir, &data_dir, &cfg_path));
+        let mut loaded = load(&cfg_path).unwrap();
+        assert_eq!(loaded.active_relay.as_deref(), Some("HK-01"));
+        assert_eq!(loaded.effective_pinned_ip().as_deref(), Some("198.51.100.7"));
+        assert!(loaded.tun_enabled);
+        assert!(loaded.core_binary_override.is_none());
+
+        // Subsequent user edit on target machine must NOT be overwritten by same seed
+        loaded.daily_mode = "global".into();
+        save(&cfg_path, &loaded).unwrap();
+        assert!(!seed_bundled_config_from_dir(&bundle_dir, &data_dir, &cfg_path));
+        assert_eq!(load(&cfg_path).unwrap().daily_mode, "global");
     }
 }

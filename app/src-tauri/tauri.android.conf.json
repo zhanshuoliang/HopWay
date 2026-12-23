@@ -1,0 +1,11 @@
+{
+  "version": "4.18.0",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "HopWay · Net Cage"
+      }
+    ]
+  }
+}

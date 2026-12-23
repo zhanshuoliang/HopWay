@@ -353,3 +353,20 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
         Ok(false)
     }
 }
+
+/// Auto-heal stale Launch at Login entries when upgrading to a newer HopWay binary (e.g. v4.2 -> v4.13).
+pub fn refresh_launch_at_login_path_if_enabled() {
+    if !read_launch_at_login() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_str = exe.to_string_lossy().to_ascii_lowercase();
+    if exe_str.contains("\\target\\debug\\")
+        || exe_str.contains("\\target\\release\\")
+        || exe_str.contains("/target/debug/")
+        || exe_str.contains("/target/release/")
+    {
+        return;
+    }
+    let _ = set_launch_at_login(true);
+}

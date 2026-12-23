@@ -205,6 +205,12 @@ impl PersistentLogger {
                 .spawn()
                 .map_err(|_| "无法打开日志目录")?;
         }
+        #[cfg(target_os = "android")]
+        {
+            let _ = dir;
+            return Err("安卓端请直接在当前日志页查看或复制日志".into());
+        }
+        #[cfg(not(target_os = "android"))]
         Ok(())
     }
 }

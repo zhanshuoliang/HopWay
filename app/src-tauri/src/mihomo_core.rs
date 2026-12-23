@@ -14,7 +14,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 use tokio::net::TcpStream;
@@ -63,6 +66,8 @@ const CHINA_DIRECT_PROCESSES: &[&str] = &[
     "ToDesk.exe",
     "ToDesk_Service.exe",
     "ToDesk",
+    "ipc_webrtc_receiver.exe",
+    "ipc_webrtc_receiver",
 ];
 
 /// Built-in AI Cage desktop & CLI processes pinned to `HopWay-Static` (with UDP blocked) inside Mihomo,
@@ -223,6 +228,7 @@ pub struct MihomoManager {
     controller_port: Mutex<u16>,
     last_error: Mutex<Option<String>>,
     runtime_config_path: Mutex<Option<PathBuf>>,
+    static_gate_open: AtomicBool,
 }
 
 impl Default for MihomoManager {
@@ -233,6 +239,7 @@ impl Default for MihomoManager {
             controller_port: Mutex::new(19097),
             last_error: Mutex::new(None),
             runtime_config_path: Mutex::new(None),
+            static_gate_open: AtomicBool::new(false),
         }
     }
 }
@@ -291,6 +298,15 @@ pub fn runtime_dir(app_data_dir: &Path) -> PathBuf { app_data_dir.join("runtime"
 
 /// Discover a usable `mihomo` binary without touching any third-party config files.
 pub fn find_core_binary(app_data_dir: &Path, override_path: Option<&str>) -> Option<(PathBuf, String)> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(lib_dir) = crate::android_bridge::native_library_dir() {
+            let p = lib_dir.join("libmihomo.so");
+            if p.is_file() {
+                return Some((p, "HopWay Android 内置内核 (Mihomo)".into()));
+            }
+        }
+    }
     if let Some(ov) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(ov);
         if p.is_file() {
@@ -373,22 +389,43 @@ pub fn geodata_status(app_data_dir: &Path) -> (bool, Vec<String>) {
 
 /// Generate a complete, leak-hardened, dual-listener Mihomo configuration YAML.
 pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &str) -> Result<String, String> {
+    generate_config_yaml_ext(cfg, app_data_dir, secret, None)
+}
+
+pub fn generate_config_yaml_ext(
+    cfg: &HopWayConfig,
+    app_data_dir: &Path,
+    secret: &str,
+    android_tun_fd: Option<i32>,
+) -> Result<String, String> {
     let relays = cfg.collect_relay_proxies();
     let active_exit = cfg.resolve_active_exit();
     let (mrs_ready, _) = geodata_status(app_data_dir);
     let geo_dir = geodata_dir(app_data_dir);
+
+    let tun_active = if cfg!(target_os = "android") || android_tun_fd.is_some() {
+        android_tun_fd.is_some()
+    } else {
+        cfg.tun_enabled && crate::firewall::is_elevated()
+    };
 
     let mut doc = Mapping::new();
     doc.insert(k("allow-lan"), Value::Bool(false));
     doc.insert(k("bind-address"), vs("127.0.0.1"));
     doc.insert(k("mode"), vs("rule"));
     doc.insert(k("log-level"), vs("warning"));
-    doc.insert(k("ipv6"), Value::Bool(false));
+    // Enable top-level IPv6 on the TUN interface when TUN is active so Meta captures IPv6 routes
+    // and IPv6 :53 DNS (preventing physical NIC IPv6 DNS / STUN bypass), while keeping `dns.ipv6: false`
+    // and rejecting global IPv6 literals below for clean IPv4 Fake-IP routing.
+    doc.insert(k("ipv6"), Value::Bool(tun_active));
     doc.insert(k("unified-delay"), Value::Bool(true));
     doc.insert(k("tcp-concurrent"), Value::Bool(true));
     doc.insert(k("keep-alive-idle"), Value::Number(15u64.into()));
     doc.insert(k("keep-alive-interval"), Value::Number(15u64.into()));
-    doc.insert(k("find-process-mode"), vs("strict"));
+    doc.insert(
+        k("find-process-mode"),
+        vs(if cfg!(target_os = "android") { "off" } else { "strict" }),
+    );
     doc.insert(k("external-controller"), vs(&format!("127.0.0.1:{}", cfg.controller_port)));
     doc.insert(k("secret"), vs(secret));
 
@@ -420,8 +457,6 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         k("listeners"),
         Value::Sequence(vec![Value::Mapping(daily_listener), Value::Mapping(cage_listener)]),
     );
-
-    let tun_active = cfg.tun_enabled && crate::firewall::is_elevated();
 
     let direct_sub_hosts = direct_subscription_hosts(cfg);
 
@@ -496,16 +531,44 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
 
     // Optional Windows TUN virtual NIC mode (captures Antigravity, terminals, Git, Go/Rust apps)
     // Connections through the Gatekeeper use the dedicated static upstream independently of TUN.
+    // NOTE: `strict-route` MUST be `false` on Windows so sing-tun does NOT install WFP firewall filters
+    // that block native WebRTC/P2P receivers (`ipc_webrtc_receiver.exe`, Sunlogin, ToDesk) from binding
+    // directly to the physical NIC via `IP_UNICAST_IF` for low-latency P2P hole-punching.
     if tun_active {
         let mut tun = Mapping::new();
         tun.insert(k("enable"), Value::Bool(true));
-        tun.insert(k("stack"), vs("mixed"));
-        tun.insert(k("auto-route"), Value::Bool(true));
-        tun.insert(k("auto-detect-interface"), Value::Bool(true));
-        tun.insert(k("strict-route"), Value::Bool(true));
-        tun.insert(k("endpoint-independent-nat"), Value::Bool(true));
-        tun.insert(k("mtu"), Value::Number(1500u64.into()));
-        tun.insert(k("dns-hijack"), Value::Sequence(vec![vs("any:53"), vs("tcp://any:53")]));
+        if let Some(fd) = android_tun_fd {
+            // Android VpnService owns routing & per-app UID filtering; hand the established tunFd
+            // directly to Mihomo using the userspace gVisor stack.
+            tun.insert(k("stack"), vs("gvisor"));
+            tun.insert(k("file-descriptor"), Value::Number((fd as i64).into()));
+            tun.insert(k("auto-route"), Value::Bool(false));
+            tun.insert(k("auto-detect-interface"), Value::Bool(false));
+            tun.insert(k("mtu"), Value::Number(1500u64.into()));
+            tun.insert(k("dns-hijack"), Value::Sequence(vec![vs("any:53"), vs("tcp://any:53")]));
+        } else {
+            tun.insert(k("stack"), vs("mixed"));
+            tun.insert(k("auto-route"), Value::Bool(true));
+            tun.insert(k("auto-detect-interface"), Value::Bool(true));
+            tun.insert(k("strict-route"), Value::Bool(false));
+            tun.insert(k("endpoint-independent-nat"), Value::Bool(true));
+            tun.insert(k("mtu"), Value::Number(1500u64.into()));
+            tun.insert(
+                k("route-exclude-address"),
+                Value::Sequence(vec![
+                    vs("10.0.0.0/8"),
+                    vs("172.16.0.0/12"),
+                    vs("192.168.0.0/16"),
+                    vs("169.254.0.0/16"),
+                    vs("224.0.0.0/4"),
+                    vs("255.255.255.255/32"),
+                    vs("fc00::/7"),
+                    vs("fe80::/10"),
+                    vs("ff00::/8"),
+                ]),
+            );
+            tun.insert(k("dns-hijack"), Value::Sequence(vec![vs("any:53"), vs("tcp://any:53")]));
+        }
         doc.insert(k("tun"), Value::Mapping(tun));
     }
 
@@ -613,13 +676,19 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         groups.push(Value::Mapping(g_relay));
     }
 
-    // Strict Static Exit Group — NEVER contains DIRECT!
+    // Fail-Closed Static Exit Gate — NEVER contains DIRECT!
+    // Defaults to `REJECT` on cold start so Android TUN / AI Cage clients cannot leak a single
+    // packet until the Watchdog verifies `egress_ip == pinned_exit_ip` and opens the gate via API.
     let mut g_static = Mapping::new();
     g_static.insert(k("name"), vs(GROUP_STATIC));
     g_static.insert(k("type"), vs("select"));
     g_static.insert(
         k("proxies"),
-        Value::Sequence(vec![vs(if has_exit { EXIT_NODE_NAME } else { "REJECT" })]),
+        Value::Sequence(if has_exit {
+            vec![vs("REJECT"), vs(EXIT_NODE_NAME)]
+        } else {
+            vec![vs("REJECT")]
+        }),
     );
     groups.push(Value::Mapping(g_static));
 
@@ -650,9 +719,12 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
     doc.insert(k("proxy-groups"), Value::Sequence(groups));
 
     // Rules: Net Cage rules ALWAYS sit at the very top so daily mode never affects Net Cage!
+    // `IN-PORT,<mihomo_cage_port>` routes directly to `EXIT_NODE_NAME` so Gatekeeper (:17899,
+    // which enforces its own Fail-Closed latch) and Watchdog probes always reach the exit chain
+    // even while the kernel `HopWay-Static` gate is held at `REJECT`.
     let mut rules: Vec<Value> = vec![
         vs(&format!("AND,((IN-PORT,{}),(NETWORK,UDP)),REJECT", cfg.mihomo_cage_port)),
-        vs(&format!("IN-PORT,{},{}", cfg.mihomo_cage_port, GROUP_STATIC)),
+        vs(&format!("IN-PORT,{},{}", cfg.mihomo_cage_port, if has_exit { EXIT_NODE_NAME } else { "REJECT" })),
         // Always keep loopback & private LAN local BEFORE AI process pinning so language servers,
         // MCP servers, and local OAuth callbacks never get sent to HopWay-Static.
         vs("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
@@ -661,6 +733,49 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         vs("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
         vs("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
     ];
+
+    // Process-level direct bypass whitelist (Sunlogin / ToDesk / IPC WebRTC receiver):
+    // Placed BEFORE WebRTC/STUN UDP guards, AI rules, and daily_mode branching so their
+    // TCP signaling and native WebRTC UDP/STUN/RTP media streams ALWAYS bypass the VPN (even in global mode).
+    for proc_name in CHINA_DIRECT_PROCESSES {
+        rules.push(vs(&format!("PROCESS-NAME,{proc_name},DIRECT")));
+    }
+
+    // Unconditional WebRTC STUN UDP leak guards (placed BEFORE `geoip-cn` / `geosite-cn` so
+    // STUN servers like stun.l.google.com:19302 or stun.cloudflare.com:3478 never slip out via
+    // China-IP DIRECT rules on either TUN or SOCKS5 :7897).
+    rules.push(vs("AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT"));
+    rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,3478-3479)),REJECT"));
+    rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT"));
+    rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT"));
+
+    // Under TUN mode, keep IPv6 loopback/LAN local and reject global IPv6 literals so China Mobile
+    // IPv6 never leaks or stalls on IPv4-only Hop-2 SOCKS5 exits (forces fast Happy-Eyalls IPv4 fallback).
+    if tun_active {
+        rules.push(vs("IP-CIDR6,::1/128,DIRECT,no-resolve"));
+        rules.push(vs("IP-CIDR6,fc00::/7,DIRECT,no-resolve"));
+        rules.push(vs("IP-CIDR6,fe80::/10,DIRECT,no-resolve"));
+        rules.push(vs("IP-CIDR6,::/0,REJECT,no-resolve"));
+    }
+
+    let android_ai_only = android_tun_fd.is_some() && cfg.android_vpn_mode == "ai_only";
+    if android_ai_only {
+        // In Android AI-Only Escort mode, VpnService captures ONLY selected AI apps.
+        // Skip all China DIRECT / daily rules so 100% of captured traffic stays Fail-Closed on HopWay-Static!
+        for h in &direct_sub_hosts {
+            if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+                rules.push(vs(&format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")));
+            } else if h.parse::<std::net::IpAddr>().is_err() {
+                rules.push(vs(&format!("DOMAIN,{h},DIRECT")));
+            }
+        }
+        if tun_active {
+            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
+        }
+        rules.push(vs(&format!("MATCH,{}", if has_exit { GROUP_STATIC } else { "REJECT" })));
+        doc.insert(k("rules"), Value::Sequence(rules));
+        return serde_yaml::to_string(&Value::Mapping(doc)).map_err(|_| "生成 Mihomo 配置失败".into());
+    }
 
     // Keep direct China IP literals (e.g. Remote-SSH to domestic Tencent/Aliyun servers like
     // 106.52.x.x:22, domestic DB/Redis/GitLab) DIRECT even when initiated from Antigravity/Codex/Devin!
@@ -698,20 +813,12 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
         }
     }
 
-    // Helper: block overseas WebRTC STUN UDP probes & QUIC (UDP:443) under TUN mode so clients
-    // (Codex/Electron/Chromium) never leak real ISP UDP IP or stall on UDP-disabled static exits.
-    // Placed AFTER China DIRECT rules in `rule` mode so domestic P2P apps (Sunlogin/ToDesk/WeChat)
-    // keep native low-latency China UDP P2P while the static upstream rejects UDP.
+    // Helper: block overseas QUIC (UDP:443) under TUN mode so clients fall back cleanly to TCP
+    // instead of stalling on UDP-disabled static exits. Placed AFTER China DIRECT rules in `rule`
+    // mode so domestic apps keep native low-latency China UDP QUIC.
     let push_tun_udp_guards = |rules: &mut Vec<Value>| {
         if tun_active {
             rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,3479)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19305)),REJECT"));
-            rules.push(vs("AND,((NETWORK,UDP),(DST-PORT,19307)),REJECT"));
         }
     };
 
@@ -720,6 +827,16 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
             rules.push(vs("MATCH,DIRECT"));
         }
         "global" => {
+            for custom in &cfg.custom_daily_rules {
+                let line = custom.trim();
+                if !line.is_empty()
+                    && !line.starts_with('#')
+                    && !line.to_ascii_uppercase().starts_with("MATCH,")
+                    && line.to_ascii_uppercase().ends_with(",DIRECT")
+                {
+                    rules.push(vs(line));
+                }
+            }
             push_tun_udp_guards(&mut rules);
             rules.push(vs(&format!("MATCH,{}", if has_exit { GROUP_STATIC } else { GROUP_DAILY })));
         }
@@ -730,9 +847,6 @@ pub fn generate_config_yaml(cfg: &HopWayConfig, app_data_dir: &Path, secret: &st
                 if !line.is_empty() && !line.starts_with('#') && !line.to_ascii_uppercase().starts_with("MATCH,") {
                     rules.push(vs(line));
                 }
-            }
-            for proc_name in CHINA_DIRECT_PROCESSES {
-                rules.push(vs(&format!("PROCESS-NAME,{proc_name},DIRECT")));
             }
             for domain in CHINA_P2P_DIRECT_DOMAINS {
                 rules.push(vs(&format!("DOMAIN-SUFFIX,{domain},DIRECT")));
@@ -813,7 +927,11 @@ impl MihomoManager {
             let _ = child.wait();
             drop(guard);
             flush_windows_dns_cache();
+        } else {
+            drop(guard);
         }
+        #[cfg(target_os = "android")]
+        crate::android_bridge::stop_vpn();
     }
 
     pub fn status(&self, cfg: &HopWayConfig, app_data_dir: &Path) -> CoreStatus {
@@ -843,12 +961,33 @@ impl MihomoManager {
         fs::create_dir_all(&rdir).map_err(|_| "无法创建运行时目录")?;
 
         let secret = self.secret.lock().unwrap().clone();
-        let yaml = generate_config_yaml(cfg, app_data_dir, &secret)?;
+        #[cfg(target_os = "android")]
+        let android_tun_fd = {
+            self.stop();
+            let fd = crate::android_bridge::establish_vpn(
+                &cfg.android_vpn_mode,
+                &cfg.android_ai_packages,
+                &cfg.android_bypass_packages,
+            )?;
+            Some(fd)
+        };
+        #[cfg(not(target_os = "android"))]
+        let android_tun_fd: Option<i32> = None;
+
+        let yaml = match generate_config_yaml_ext(cfg, app_data_dir, &secret, android_tun_fd) {
+            Ok(y) => y,
+            Err(e) => {
+                #[cfg(target_os = "android")]
+                crate::android_bridge::stop_vpn();
+                return Err(e);
+            }
+        };
 
         let candidate_path = rdir.join("config.candidate.yaml");
         let final_path = rdir.join("config.yaml");
         fs::write(&candidate_path, yaml.as_bytes()).map_err(|_| "无法写入候选配置")?;
 
+        #[cfg(not(target_os = "android"))]
         if let Err(err) = validate_config(&binary, app_data_dir, &candidate_path) {
             *self.last_error.lock().unwrap() = Some(err.clone());
             let _ = fs::remove_file(&candidate_path);
@@ -858,6 +997,7 @@ impl MihomoManager {
         fs::write(&final_path, yaml.as_bytes()).map_err(|_| "无法写入运行配置")?;
         let _ = fs::remove_file(&candidate_path);
 
+        #[cfg(not(target_os = "android"))]
         self.stop();
 
         // Wait briefly for Windows to release previously bound local ports (prevents transient bind failures)
@@ -883,6 +1023,8 @@ impl MihomoManager {
                 cfg.daily_port
             );
             *self.last_error.lock().unwrap() = Some(msg.clone());
+            #[cfg(target_os = "android")]
+            crate::android_bridge::stop_vpn();
             return Err(msg);
         }
 
@@ -904,6 +1046,22 @@ impl MihomoManager {
                 .stdin(Stdio::null())
                 .stdout(stdout_cfg)
                 .stderr(stderr_cfg);
+            #[cfg(target_os = "android")]
+            {
+                cmd.env("HOME", app_data_dir);
+                if let Some(fd) = android_tun_fd {
+                    use std::os::unix::process::CommandExt;
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0 {
+                                libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+            }
             hide_cmd(&mut cmd);
             cmd.spawn().map_err(|e| format!("启动 Mihomo 内核失败：{e}"))
         };
@@ -948,6 +1106,8 @@ impl MihomoManager {
                 format!("Mihomo 启动失败：{short}")
             };
             *self.last_error.lock().unwrap() = Some(msg.clone());
+            #[cfg(target_os = "android")]
+            crate::android_bridge::stop_vpn();
             return Err(msg);
         }
         *self.last_error.lock().unwrap() = None;
@@ -986,6 +1146,26 @@ impl MihomoManager {
             send_put(GROUP_RELAY_SELECT, active);
         }
         send_put(GROUP_RELAY, if cfg.fallback_enabled { GROUP_RELAY_AUTO } else { GROUP_RELAY_SELECT });
+        let gate_open = self.static_gate_open.load(Ordering::SeqCst) && cfg.resolve_active_exit().is_some();
+        send_put(GROUP_STATIC, if gate_open { EXIT_NODE_NAME } else { "REJECT" });
+    }
+
+    /// Flip the kernel-level Fail-Closed `HopWay-Static` gate (`REJECT` <-> `HopWay-Exit-Node`).
+    /// On a hard trip (`open == false && sever_connections`), also calls `DELETE /connections` to
+    /// immediately cut all active TUN sockets for Claude / ChatGPT / AI domains.
+    pub async fn set_static_gate(&self, open: bool, sever_connections: bool) {
+        self.static_gate_open.store(open, Ordering::SeqCst);
+        if !self.is_running() {
+            return;
+        }
+        let target = if open { EXIT_NODE_NAME } else { "REJECT" };
+        let body = serde_json::json!({ "name": target }).to_string();
+        let _ = self
+            .api_request(Method::PUT, &format!("/proxies/{GROUP_STATIC}"), Some(body))
+            .await;
+        if !open && sever_connections {
+            let _ = self.api_request(Method::DELETE, "/connections", None).await;
+        }
     }
 
     fn controller_info(&self) -> (u16, String) {
@@ -1053,6 +1233,26 @@ impl MihomoManager {
             return Err(format!("切换故障转移模式失败 (HTTP {status})"));
         }
         Ok(())
+    }
+
+    /// Query total download/upload bytes and active connection count from Mihomo's `/connections` endpoint.
+    pub async fn fetch_connections_summary(&self) -> Option<(u64, u64, u32)> {
+        if !self.is_running() {
+            return None;
+        }
+        let (status, text) = self.api_request(Method::GET, "/connections", None).await.ok()?;
+        if status != 200 {
+            return None;
+        }
+        let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        let dl = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+        let ul = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+        let count = v
+            .get("connections")
+            .and_then(|x| x.as_array())
+            .map(|a| a.len() as u32)
+            .unwrap_or(0);
+        Some((dl, ul, count))
     }
 
     /// Query the leaf Hop-1 relay node currently carrying traffic inside Mihomo
@@ -1132,6 +1332,13 @@ impl MihomoManager {
 
 /// Download official open-source Mihomo binary for the current OS/arch into `app_data_dir/core/`.
 pub fn download_official_mihomo(app_data_dir: &Path, proxy_port: Option<u16>) -> Result<PathBuf, String> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app_data_dir, proxy_port);
+        Err("Android 版已内置官方 Mihomo 内核，无需单独下载".into())
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
     let dest_dir = core_dir(app_data_dir);
     fs::create_dir_all(&dest_dir).map_err(|_| "无法创建内核目录")?;
     let curl = curl_binary()?;
@@ -1201,9 +1408,6 @@ pub fn download_official_mihomo(app_data_dir: &Path, proxy_port: Option<u16>) ->
             .ok_or("未找到 macOS Mihomo 安装包")?
     };
 
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let asset_url: String = return Err("当前平台暂不支持自动下载内核".into());
-
     let tmp = tempfile::tempdir().map_err(|_| "无法创建临时下载目录")?;
     let archive_name = if cfg!(windows) { "mihomo.zip" } else { "mihomo.gz" };
     let archive_path = tmp.path().join(archive_name);
@@ -1272,12 +1476,14 @@ pub fn download_official_mihomo(app_data_dir: &Path, proxy_port: Option<u16>) ->
         let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
         Ok(dest)
     }
+    }
 }
 
 /// Download official MetaCubeX MRS geodata files (`private`, `cn`, `geoip-cn`) for fast China direct routing.
 pub fn download_mrs_geodata(app_data_dir: &Path, proxy_port: Option<u16>) -> Result<Vec<String>, String> {
     let dir = geodata_dir(app_data_dir);
     fs::create_dir_all(&dir).map_err(|_| "无法创建规则集目录")?;
+    #[cfg(not(target_os = "android"))]
     let curl = curl_binary()?;
     let mut downloaded = Vec::new();
     for (filename, urls) in MRS_FILES {
@@ -1285,25 +1491,45 @@ pub fn download_mrs_geodata(app_data_dir: &Path, proxy_port: Option<u16>) -> Res
         let final_file = dir.join(filename);
         let mut ok = false;
         for url in *urls {
-            let mut args = vec![
-                "--silent".into(), "--fail".into(), "--location".into(), "--max-time".into(), "45".into(),
-                "-o".into(), tmp_file.to_string_lossy().into_owned(),
-                (*url).to_owned(),
-            ];
-            if let Some(p) = proxy_port {
-                args.push("--proxy".into());
-                args.push(format!("http://127.0.0.1:{p}"));
+            #[cfg(target_os = "android")]
+            {
+                if let Ok((status, _hdrs, body)) = crate::android_bridge::http_get(
+                    url,
+                    proxy_port,
+                    Some("HopWay"),
+                    10000,
+                    45000,
+                    16 * 1024 * 1024,
+                ) {
+                    if (200..300).contains(&status) && body.len() > 256 && fs::write(&tmp_file, &body).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+                let _ = fs::remove_file(&tmp_file);
             }
-            let mut dl_cmd = Command::new(&curl);
-            dl_cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            hide_cmd(&mut dl_cmd);
-            let status = dl_cmd.status();
-            let valid_size = fs::metadata(&tmp_file).map(|m| m.len() > 256).unwrap_or(false);
-            if status.map(|s| s.success()).unwrap_or(false) && valid_size {
-                ok = true;
-                break;
+            #[cfg(not(target_os = "android"))]
+            {
+                let mut args = vec![
+                    "--silent".into(), "--fail".into(), "--location".into(), "--max-time".into(), "45".into(),
+                    "-o".into(), tmp_file.to_string_lossy().into_owned(),
+                    (*url).to_owned(),
+                ];
+                if let Some(p) = proxy_port {
+                    args.push("--proxy".into());
+                    args.push(format!("http://127.0.0.1:{p}"));
+                }
+                let mut dl_cmd = Command::new(&curl);
+                dl_cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                hide_cmd(&mut dl_cmd);
+                let status = dl_cmd.status();
+                let valid_size = fs::metadata(&tmp_file).map(|m| m.len() > 256).unwrap_or(false);
+                if status.map(|s| s.success()).unwrap_or(false) && valid_size {
+                    ok = true;
+                    break;
+                }
+                let _ = fs::remove_file(&tmp_file);
             }
-            let _ = fs::remove_file(&tmp_file);
         }
         if !ok {
             return Err(format!("下载规则集 {filename} 失败，请检查网络"));
@@ -1338,13 +1564,13 @@ mod tests {
         assert_eq!(doc.get("ipv6"), Some(&Value::Bool(false)));
         let rules = doc.get("rules").unwrap().as_sequence().unwrap();
         assert_eq!(rules[0].as_str(), Some("AND,((IN-PORT,17891),(NETWORK,UDP)),REJECT"));
-        assert_eq!(rules[1].as_str(), Some("IN-PORT,17891,HopWay-Static"));
+        assert_eq!(rules[1].as_str(), Some("IN-PORT,17891,HopWay-Exit-Node"));
 
         let static_group = doc.get("proxy-groups").unwrap().as_sequence().unwrap()
             .iter().find(|g| g.get("name").and_then(Value::as_str) == Some(GROUP_STATIC)).unwrap();
         let members: Vec<&str> = static_group.get("proxies").unwrap().as_sequence().unwrap()
             .iter().filter_map(Value::as_str).collect();
-        assert_eq!(members, vec![EXIT_NODE_NAME]);
+        assert_eq!(members, vec!["REJECT", EXIT_NODE_NAME]);
         assert!(!members.contains(&"DIRECT"));
 
         let rule_strs: Vec<&str> = rules.iter().filter_map(Value::as_str).collect();
@@ -1421,8 +1647,9 @@ mod tests {
         let rules: Vec<&str> = doc.get("rules").unwrap().as_sequence().unwrap()
             .iter().filter_map(Value::as_str).collect();
         assert_eq!(rules[0], "AND,((IN-PORT,17891),(NETWORK,UDP)),REJECT");
-        assert_eq!(rules[1], "IN-PORT,17891,HopWay-Static");
+        assert_eq!(rules[1], "IN-PORT,17891,REJECT");
         assert!(rules.contains(&"PROCESS-NAME,SunloginClient.exe,DIRECT"));
+        assert!(rules.contains(&"PROCESS-NAME,ipc_webrtc_receiver.exe,DIRECT"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,oray.com,DIRECT"));
         assert!(rules.contains(&"RULE-SET,geosite-cn,DIRECT"));
         assert!(rules.contains(&"RULE-SET,geoip-cn,DIRECT"));
@@ -1500,9 +1727,48 @@ mod tests {
         let doc_mrs: Value = serde_yaml::from_str(&yaml_mrs).unwrap();
         let rules_mrs: Vec<&str> = doc_mrs.get("rules").unwrap().as_sequence().unwrap()
             .iter().filter_map(Value::as_str).collect();
+        let ipc_pos = rules_mrs.iter().position(|r| *r == "PROCESS-NAME,ipc_webrtc_receiver.exe,DIRECT").unwrap();
+        let stun_kw_pos = rules_mrs.iter().position(|r| *r == "AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT").unwrap();
+        let stun_19302_pos = rules_mrs.iter().position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT").unwrap();
         let cn_ip_pos = rules_mrs.iter().position(|r| *r == "RULE-SET,geoip-cn,DIRECT,no-resolve").unwrap();
         let cn_ssh_pos = rules_mrs.iter().position(|r| *r == "AND,((DST-PORT,22),(RULE-SET,geoip-cn)),DIRECT").unwrap();
         let ag_pos_mrs = rules_mrs.iter().position(|r| *r == "PROCESS-NAME,Antigravity.exe,HopWay-Static").unwrap();
-        assert!(cn_ip_pos < ag_pos_mrs && cn_ssh_pos < ag_pos_mrs);
+        assert!(ipc_pos < stun_kw_pos && stun_kw_pos < stun_19302_pos);
+        assert!(stun_19302_pos < cn_ip_pos && cn_ip_pos < ag_pos_mrs && cn_ssh_pos < ag_pos_mrs);
+
+        // In default rule mode with MRS geodata, STUN reject guards must also precede geosite-cn / geoip-cn
+        let mut cfg_rule = HopWayConfig::default();
+        cfg_rule.daily_mode = "rule".into();
+        let yaml_rule = generate_config_yaml(&cfg_rule, tmp.path(), "test-secret").unwrap();
+        let doc_rule: Value = serde_yaml::from_str(&yaml_rule).unwrap();
+        let rules_rule: Vec<&str> = doc_rule.get("rules").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        let r_stun_kw = rules_rule.iter().position(|r| *r == "AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT").unwrap();
+        let r_stun_19302 = rules_rule.iter().position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT").unwrap();
+        let r_geosite_cn = rules_rule.iter().position(|r| *r == "RULE-SET,geosite-cn,DIRECT").unwrap();
+        let r_geoip_cn = rules_rule.iter().position(|r| *r == "RULE-SET,geoip-cn,DIRECT").unwrap();
+        assert!(r_stun_kw < r_geosite_cn && r_stun_19302 < r_geosite_cn && r_stun_19302 < r_geoip_cn);
+    }
+
+    #[test]
+    fn android_ai_only_mode_uses_tun_fd_and_locks_all_traffic_to_static_gate() {
+        let mut cfg = HopWayConfig::default();
+        cfg.android_vpn_mode = "ai_only".into();
+        cfg.upsert_custom_proxy(&CustomProxyInput {
+            id: None, hop: "exit".into(), name: "TokyoStatic".into(),
+            raw_config: "203.0.113.10:10808:user:pass".into(),
+            protocol: String::new(), server: String::new(), port: None, username: String::new(), password: String::new(),
+        }).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = generate_config_yaml_ext(&cfg, tmp.path(), "test-secret", Some(42)).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let tun = doc.get("tun").unwrap().as_mapping().unwrap();
+        assert_eq!(tun.get(Value::String("file-descriptor".into())), Some(&Value::Number(42i64.into())));
+        assert_eq!(tun.get(Value::String("stack".into())), Some(&vs("gvisor")));
+        assert_eq!(tun.get(Value::String("auto-route".into())), Some(&Value::Bool(false)));
+        let rules: Vec<&str> = doc.get("rules").unwrap().as_sequence().unwrap()
+            .iter().filter_map(Value::as_str).collect();
+        assert!(!rules.iter().any(|r| r.contains("geosite-cn")));
+        assert_eq!(rules.last().copied(), Some("MATCH,HopWay-Static"));
     }
 }

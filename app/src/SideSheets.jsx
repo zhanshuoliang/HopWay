@@ -174,7 +174,7 @@ export function RulesSheet({ overview, busy, onDownloadGeodata, onSaveRules, onC
           rows={5}
           value={rulesDraft}
           onChange={(e) => setRulesDraft(e.target.value)}
-          placeholder={"每行一条 Mihomo 规则，例如：\nDOMAIN-SUFFIX,mycompany.com,DIRECT"}
+          placeholder={"每行一条 Mihomo 规则，例如：\nPROCESS-NAME,ipc_webrtc_receiver.exe,DIRECT\nDOMAIN-SUFFIX,mycompany.com,DIRECT"}
         />
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
           <button
