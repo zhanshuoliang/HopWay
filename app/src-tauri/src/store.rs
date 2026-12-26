@@ -173,6 +173,10 @@ pub struct HopWayConfig {
     pub android_ai_packages: Vec<String>,
     #[serde(default)]
     pub android_bypass_packages: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub update_manifest_url: String,
     #[serde(default = "default_caged_apps")]
     pub caged_apps: Vec<CagedAppConfig>,
 }
@@ -304,6 +308,8 @@ impl Default for HopWayConfig {
             android_vpn_mode: default_android_vpn_mode(),
             android_ai_packages: default_android_ai_packages(),
             android_bypass_packages: Vec::new(),
+            auto_check_update: true,
+            update_manifest_url: String::new(),
             caged_apps: default_caged_apps(),
         }
     }
@@ -378,6 +384,8 @@ pub struct StoreView {
     pub android_vpn_mode: String,
     pub android_ai_packages: Vec<String>,
     pub android_bypass_packages: Vec<String>,
+    pub auto_check_update: bool,
+    pub update_manifest_url: String,
     pub caged_apps: Vec<CagedAppConfig>,
 }
 
@@ -443,6 +451,8 @@ pub struct SettingsPatch {
     pub android_vpn_mode: Option<String>,
     pub android_ai_packages: Option<Vec<String>>,
     pub android_bypass_packages: Option<Vec<String>>,
+    pub auto_check_update: Option<bool>,
+    pub update_manifest_url: Option<String>,
 }
 
 // ---------------- Helpers ----------------
@@ -1567,6 +1577,8 @@ impl HopWayConfig {
             android_vpn_mode: self.android_vpn_mode.clone(),
             android_ai_packages: self.android_ai_packages.clone(),
             android_bypass_packages: self.android_bypass_packages.clone(),
+            auto_check_update: self.auto_check_update,
+            update_manifest_url: self.update_manifest_url.clone(),
             caged_apps: self.caged_apps.clone(),
         }
     }

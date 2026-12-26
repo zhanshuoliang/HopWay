@@ -188,7 +188,7 @@ export function ObsidianDashboard({
   }, [primarySub]);
 
   return (
-    <div className={`hw-open-dash ${isTripped ? "tripped" : ""}`}>
+    <div className={`hw-open-dash ${!overview.core.running ? "stopped" : isTripped ? "tripped" : ""}`}>
       {/* Minimal Borderless Top Strip */}
       <div className="hw-open-topbar">
         <button className="hw-route-inline" onClick={() => onNavigate("logs")} title="点击查看实时运行日志">
@@ -327,11 +327,15 @@ export function ObsidianDashboard({
 
             {/* Origin -> Hop 1 -> Hop 2 Beacons */}
             <circle cx={ORIGIN.x} cy={ORIGIN.y} r="0.82" className="hw-origin-dot" />
-            <circle cx={h1.x} cy={h1.y} r="2.2" fill="none" strokeWidth="0.32" className="hw-ring-h1" />
+            {overview.core.running && <circle cx={h1.x} cy={h1.y} r="2.2" fill="none" strokeWidth="0.32" className="hw-ring-h1" />}
             <circle cx={h1.x} cy={h1.y} r="1.02" className="hw-beacon-h1" stroke="#ffffff" strokeWidth="0.28" />
 
-            <circle cx={h2.x} cy={h2.y} r="3.0" fill="none" strokeWidth="0.36" className={`hw-ring-h2 ${isTripped ? "err" : ""}`} />
-            <circle cx={h2.x} cy={h2.y} r="3.0" fill="none" strokeWidth="0.3" className={`hw-ring-h2 delay ${isTripped ? "err" : ""}`} />
+            {overview.core.running && (
+              <>
+                <circle cx={h2.x} cy={h2.y} r="3.0" fill="none" strokeWidth="0.36" className={`hw-ring-h2 ${isTripped ? "err" : ""}`} />
+                <circle cx={h2.x} cy={h2.y} r="3.0" fill="none" strokeWidth="0.3" className={`hw-ring-h2 delay ${isTripped ? "err" : ""}`} />
+              </>
+            )}
             <circle cx={h2.x} cy={h2.y} r="1.32" className={`hw-beacon-h2 ${isTripped ? "err" : ""}`} stroke="#ffffff" strokeWidth="0.36" />
           </svg>
         </div>
@@ -340,14 +344,16 @@ export function ObsidianDashboard({
         <div className="hw-hud-top">
           <div className="hw-ip-naked">
             <div className="hw-ip-meta">
-              <span className={`hw-dot ${isTripped ? "err" : isOpen ? "ok" : "amber"}`} />
+              <span className={`hw-dot ${!overview.core.running ? "" : isTripped ? "err" : isOpen ? "ok" : "amber"}`} />
               <Flag code={exitFlagCode} />
               <span>
-                {isTripped
-                  ? "Fail-Closed 已熔断"
-                  : isVerifying
-                    ? "正在校验静态出口..."
-                    : `${overview.store.activeExitName || "未配置静态出口"} · 出口已锁定`}
+                {!overview.core.running
+                  ? `${overview.store.activeExitName || "静态出口"} · 已停止护航`
+                  : isTripped
+                    ? "Fail-Closed 已熔断"
+                    : isVerifying
+                      ? "正在校验静态出口..."
+                      : `${overview.store.activeExitName || "未配置静态出口"} · 出口已锁定`}
               </span>
             </div>
             <div className={`hw-ip-val mono ${isTripped ? "err" : ""}`}>

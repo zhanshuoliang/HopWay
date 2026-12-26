@@ -1,0 +1,202 @@
+name: Release HopWay Multi-Platform OTA
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.23.0)"
+        required: true
+        default: "v4.23.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Install & Build Frontend
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+          npm run test:sites
+      - name: Run Rust Unit Tests & Build Windows Release EXE
+        working-directory: app/src-tauri
+        run: |
+          cargo test --lib
+          cargo build --release --bin hopway --features tauri/custom-protocol
+      - name: Stage Windows Artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-win -Force | Out-Null
+          Copy-Item app/src-tauri/target/release/hopway.exe release-win/HopWay-Win64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hopway-win64
+          path: release-win/HopWay-Win64.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Install & Build macOS arm64
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+          npm run test:sites
+          npm run tauri -- build --target aarch64-apple-darwin
+      - name: Stage macOS Artifacts
+        run: |
+          mkdir -p release-mac
+          BUNDLE_DIR="app/src-tauri/target/aarch64-apple-darwin/release/bundle"
+          cp "$BUNDLE_DIR"/dmg/*.dmg release-mac/HopWay-macOS-arm64.dmg
+          tar -czf release-mac/HopWay-macOS-arm64.app.tar.gz -C "$BUNDLE_DIR/macos" HopWay.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hopway-macos
+          path: |
+            release-mac/HopWay-macOS-arm64.dmg
+            release-mac/HopWay-macOS-arm64.app.tar.gz
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK & Build-Tools
+        run: sdkmanager "ndk;28.2.13676358" "platforms;android-35" "build-tools;35.0.0"
+      - name: Init Android & Bundle Official Mihomo + MRS Geodata (No Personal Seed)
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          cd app
+          npm ci
+          npx tauri android init --ci
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p src-tauri/gen/android/app/src/main/assets/geodata
+          curl -fL "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-android-arm64-v8-v1.19.35.gz" | gunzip > src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
+          curl -fL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geo/geoip/cn.mrs" -o src-tauri/gen/android/app/src/main/assets/geodata/geoip-cn.mrs
+          curl -fL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geo/geosite/cn.mrs" -o src-tauri/gen/android/app/src/main/assets/geodata/geosite-cn.mrs
+          curl -fL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geo/geosite/private.mrs" -o src-tauri/gen/android/app/src/main/assets/geodata/geosite-private.mrs
+          npx tauri android build --apk --target aarch64 --ci
+      - name: Align & Sign Pure Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p release-android
+          UNSIGNED=$(find app/src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -n 1)
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" release-android/aligned.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/hopway.jks
+            "$BT/apksigner" sign --ks /tmp/hopway.jks --ks-key-alias "${ANDROID_KEY_ALIAS:-hopway}" --ks-pass "pass:${ANDROID_KEYSTORE_PASS}" --key-pass "pass:${ANDROID_KEYSTORE_PASS}" --out release-android/HopWay-Android-arm64.apk release-android/aligned.apk
+            rm -f /tmp/hopway.jks
+          else
+            cp release-android/aligned.apk release-android/HopWay-Android-arm64.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hopway-android
+          path: release-android/HopWay-Android-arm64.apk
+
+  publish-release:
+    needs: [build-windows, build-macos, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Generate latest.json Manifest with SHA-256
+        id: manifest
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          REPO="${{ github.repository }}"
+          BASE="https://github.com/${REPO}/releases/download/${TAG}"
+          mkdir -p dist-release
+          cp artifacts/hopway-win64/HopWay-Win64.exe dist-release/
+          cp artifacts/hopway-macos/HopWay-macOS-arm64.app.tar.gz dist-release/
+          cp artifacts/hopway-macos/HopWay-macOS-arm64.dmg dist-release/
+          cp artifacts/hopway-android/HopWay-Android-arm64.apk dist-release/
+
+          WIN_SHA=$(sha256sum dist-release/HopWay-Win64.exe | awk '{print $1}')
+          WIN_SIZE=$(stat -c%s dist-release/HopWay-Win64.exe)
+          MAC_SHA=$(sha256sum dist-release/HopWay-macOS-arm64.app.tar.gz | awk '{print $1}')
+          MAC_SIZE=$(stat -c%s dist-release/HopWay-macOS-arm64.app.tar.gz)
+          AND_SHA=$(sha256sum dist-release/HopWay-Android-arm64.apk | awk '{print $1}')
+          AND_SIZE=$(stat -c%s dist-release/HopWay-Android-arm64.apk)
+          PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          cat > dist-release/latest.json <<EOF
+          {
+            "version": "${VER}",
+            "pubDate": "${PUB_DATE}",
+            "notes": "HopWay ${TAG} 自动发布版本（支持 Windows / macOS arm64 / Android arm64 OTA 升级）。",
+            "platforms": {
+              "windows-x86_64": {
+                "url": "${BASE}/HopWay-Win64.exe",
+                "sha256": "${WIN_SHA}",
+                "size": ${WIN_SIZE}
+              },
+              "darwin-aarch64": {
+                "url": "${BASE}/HopWay-macOS-arm64.app.tar.gz",
+                "sha256": "${MAC_SHA}",
+                "size": ${MAC_SIZE}
+              },
+              "android-arm64": {
+                "url": "${BASE}/HopWay-Android-arm64.apk",
+                "sha256": "${AND_SHA}",
+                "size": ${AND_SIZE}
+              }
+            }
+          }
+          EOF
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.manifest.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist-release/latest.json
+            dist-release/HopWay-Win64.exe
+            dist-release/HopWay-macOS-arm64.app.tar.gz
+            dist-release/HopWay-macOS-arm64.dmg
+            dist-release/HopWay-Android-arm64.apk

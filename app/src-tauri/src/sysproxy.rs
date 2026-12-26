@@ -76,15 +76,22 @@ mod platform {
                 .map_err(|_| "无法访问 Windows 系统代理注册表项")?;
 
             if enabled {
+                let endpoint = format!("127.0.0.1:{port}");
                 let mut prev = self.previous.lock().unwrap();
                 if prev.is_none() {
+                    let prev_server: String = key.get_value("ProxyServer").unwrap_or_default();
+                    let prev_enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+                    let is_self = prev_server.eq_ignore_ascii_case(&endpoint)
+                        || prev_server.contains(&endpoint)
+                        || prev_server.contains(&format!("localhost:{port}"));
+                    // Never snapshot HopWay's own stale proxy as "previous", otherwise stopping
+                    // Mihomo would "restore" ProxyEnable=1 pointing at a dead local port!
                     *prev = Some(SavedState {
-                        enabled: key.get_value("ProxyEnable").unwrap_or(0),
-                        server: key.get_value("ProxyServer").unwrap_or_default(),
+                        enabled: if is_self { 0 } else { prev_enabled },
+                        server: if is_self { String::new() } else { prev_server },
                         override_list: key.get_value("ProxyOverride").unwrap_or_default(),
                     });
                 }
-                let endpoint = format!("127.0.0.1:{port}");
                 key.set_value("ProxyEnable", &1u32).map_err(|_| "启用系统代理失败")?;
                 key.set_value("ProxyServer", &endpoint).map_err(|_| "写入系统代理地址失败")?;
                 key.set_value("ProxyOverride", &DEFAULT_BYPASS).map_err(|_| "写入代理绕过列表失败")?;
@@ -96,6 +103,23 @@ mod platform {
                 notify_wininet();
             }
             Ok(read_status(port))
+        }
+
+        pub fn disable_if_pointing_to(&self, port: u16) {
+            let root = RegKey::predef(HKEY_CURRENT_USER);
+            let Ok(key) = root.open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ | KEY_WRITE) else { return };
+            let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+            let server: String = key.get_value("ProxyServer").unwrap_or_default();
+            let endpoint = format!("127.0.0.1:{port}");
+            if enabled != 0
+                && (server.eq_ignore_ascii_case(&endpoint)
+                    || server.contains(&endpoint)
+                    || server.contains(&format!("localhost:{port}")))
+            {
+                let _ = key.set_value("ProxyEnable", &0u32);
+                *self.managed_active.lock().unwrap() = false;
+                notify_wininet();
+            }
         }
 
         pub fn restore_on_exit(&self) {
@@ -233,6 +257,12 @@ mod platform {
             Ok(read_status(port))
         }
 
+        pub fn disable_if_pointing_to(&self, port: u16) {
+            if read_status(port).matches_hopway {
+                let _ = self.set_enabled(false, port);
+            }
+        }
+
         pub fn restore_on_exit(&self) {
             if !*self.managed_active.lock().unwrap() {
                 return;
@@ -260,11 +290,41 @@ mod platform {
         pub fn set_enabled(&self, _enabled: bool, port: u16) -> Result<SystemProxyStatus, String> {
             Ok(read_status(port))
         }
+        pub fn disable_if_pointing_to(&self, _port: u16) {}
         pub fn restore_on_exit(&self) {}
     }
 }
 
 pub use platform::{read_status, SystemProxyGuard};
+
+/// Flush OS DNS resolver cache after stopping Mihomo / TUN so stale Fake-IP (`198.18.x.x`) entries
+/// never block direct internet browsing.
+pub fn flush_system_dns() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let ipconfig = std::path::PathBuf::from(root).join("System32\\ipconfig.exe");
+        let _ = Command::new(ipconfig)
+            .arg("/flushdns")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("/usr/bin/dscacheutil")
+            .arg("-flushcache")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 // ---------------- Cross-Platform Launch at Login (开机自启) ----------------
 

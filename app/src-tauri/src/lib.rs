@@ -10,6 +10,7 @@ mod store;
 mod sysproxy;
 #[cfg(not(target_os = "android"))]
 mod tray_icon;
+mod updater;
 
 use serde::Serialize;
 use std::{
@@ -23,8 +24,8 @@ use std::{
 };
 #[cfg(not(target_os = "android"))]
 use tauri::{
-    menu::{Menu, MenuItem},
-    tray::{TrayIcon, TrayIconBuilder},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, State,
 };
 #[cfg(target_os = "android")]
@@ -70,6 +71,12 @@ struct TrayInner {
     tray: TrayIcon<tauri::Wry>,
     status_item: MenuItem<tauri::Wry>,
     route_item: MenuItem<tauri::Wry>,
+    core_item: MenuItem<tauri::Wry>,
+    sysproxy_item: MenuItem<tauri::Wry>,
+    mode_rule_item: MenuItem<tauri::Wry>,
+    mode_global_item: MenuItem<tauri::Wry>,
+    mode_direct_item: MenuItem<tauri::Wry>,
+    widget_item: MenuItem<tauri::Wry>,
     last_visual: Option<tray_icon::TrayVisualState>,
     last_tooltip: String,
 }
@@ -107,6 +114,7 @@ impl Default for WidgetDockState {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppOverview {
+    app_version: String,
     platform: String,
     android_ai_apps: Vec<android_bridge::AndroidAiAppStatus>,
     store: store::StoreView,
@@ -603,6 +611,17 @@ fn update_tray(app: &tauri::AppHandle, cfg: &store::HopWayConfig, gate: &gatekee
 
             let _ = inner.status_item.set_text(&state_label);
             let _ = inner.route_item.set_text(&route_text);
+            let _ = inner.core_item.set_text(if core_running { "⏹ 停止双跳护航" } else { "▶ 启动双跳护航" });
+            let sys_on = sysproxy::read_status(cfg.daily_port).matches_hopway;
+            let _ = inner.sysproxy_item.set_text(if sys_on { "✓ 系统代理：已开启" } else { "○ 系统代理：已关闭" });
+            let _ = inner.mode_rule_item.set_text(if cfg.daily_mode == "rule" { "● 智能分流（国内直连）" } else { "   智能分流（国内直连）" });
+            let _ = inner.mode_global_item.set_text(if cfg.daily_mode == "global" { "● 全局静态" } else { "   全局静态" });
+            let _ = inner.mode_direct_item.set_text(if cfg.daily_mode == "direct" { "● 直连" } else { "   直连" });
+            let widget_visible = app
+                .get_webview_window("widget")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let _ = inner.widget_item.set_text(if widget_visible { "📌 隐藏贴边小组件" } else { "📌 显示贴边小组件" });
             if inner.last_visual != Some(visual) {
                 let _ = inner.tray.set_icon(Some(tray_icon::icon_for_state(visual)));
                 inner.last_visual = Some(visual);
@@ -642,7 +661,10 @@ fn cleanup_on_exit(state: &RuntimeState) {
         );
     }
     state.mihomo.stop();
+    let daily_port = state.config.lock().unwrap().daily_port;
     state.sysproxy.restore_on_exit();
+    state.sysproxy.disable_if_pointing_to(daily_port);
+    sysproxy::flush_system_dns();
     state.logger.append("info", Some("system"), "HopWay 已退出，已停止内置 Mihomo 并恢复日常系统代理");
 }
 
@@ -670,6 +692,7 @@ fn build_overview(app: &tauri::AppHandle, state: &RuntimeState) -> Result<AppOve
         Vec::new()
     };
     Ok(AppOverview {
+        app_version: updater::current_version().to_owned(),
         platform,
         android_ai_apps,
         store: cfg.to_view(),
@@ -1230,6 +1253,12 @@ async fn update_settings(
                 }
             }
         }
+        if let Some(v) = patch.auto_check_update {
+            cfg.auto_check_update = v;
+        }
+        if let Some(url) = patch.update_manifest_url {
+            cfg.update_manifest_url = url.trim().to_owned();
+        }
         store::save(&path, &cfg)?;
         cfg.clone()
     };
@@ -1272,11 +1301,13 @@ async fn start_core(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Re
 #[tauri::command]
 async fn stop_core(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<AppOverview, String> {
     state.mihomo.stop();
-    // Cleanly restore daily system proxy when pausing Mihomo so regular browsing never stalls on dead :7897;
-    state.sysproxy.restore_on_exit();
     let cfg = state.config.lock().unwrap().clone();
+    // Cleanly restore & clear any stale system proxy pointing at dead daily_port, and flush TUN Fake-IP DNS cache.
+    state.sysproxy.restore_on_exit();
+    state.sysproxy.disable_if_pointing_to(cfg.daily_port);
+    sysproxy::flush_system_dns();
     sync_watchdog(&state, &cfg);
-    state.gatekeeper.push_log("warn", "内置 Mihomo 已停止，门卫已关闭代理连接");
+    state.gatekeeper.push_log("warn", "内置 Mihomo 已停止，已关闭系统代理并刷新 DNS 缓存");
     emit_overview(&app, &state);
     build_overview(&app, &state)
 }
@@ -1524,6 +1555,52 @@ async fn clear_all_firewall_locks(state: State<'_, RuntimeState>) -> Result<(), 
         .map_err(|_| "清理防火墙规则失败")??;
     state.gatekeeper.push_log("info", "已清理 HopWay 的进程保护防火墙规则");
     Ok(())
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, RuntimeState>) -> Result<updater::UpdateCheckResult, String> {
+    let (manifest_url, proxy_port) = {
+        let cfg = state.config.lock().unwrap();
+        let dp = state.mihomo.is_running().then_some(cfg.daily_port);
+        (cfg.update_manifest_url.clone(), dp)
+    };
+    tauri::async_runtime::spawn_blocking(move || updater::check_for_update(&manifest_url, proxy_port))
+        .await
+        .map_err(|_| "检查更新任务异常终止")?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    url: String,
+    sha256: String,
+) -> Result<String, String> {
+    let dir = app_data_dir(&app)?;
+    let proxy_port = {
+        let cfg = state.config.lock().unwrap();
+        state.mihomo.is_running().then_some(cfg.daily_port)
+    };
+    state.gatekeeper.push_log("info", format!("正在下载 HopWay OTA 更新包：{url}"));
+    let downloaded = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_verify_update(&url, &sha256, &dir, proxy_port)
+    })
+    .await
+    .map_err(|_| "下载更新任务异常终止")??;
+
+    state.gatekeeper.push_log("ok", "更新包 SHA-256 校验通过，正在准备安装升级...");
+    let should_exit = updater::apply_downloaded_update(&downloaded)?;
+    if should_exit {
+        cleanup_on_exit(&state);
+        let exit_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+            exit_app.exit(0);
+        });
+        Ok("更新包已校验完成，HopWay 正在自动替换并重启...".into())
+    } else {
+        Ok("已校验并调起系统安装器，请在弹窗中点击「更新」完成升级".into())
+    }
 }
 
 #[tauri::command]
@@ -2293,6 +2370,37 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             let tray_icon_img = tray_icon::icon_for_state(tray_icon::TrayVisualState::Stopped);
 
+            // Background gentle OTA update check 6 seconds after startup (never auto-restarts)
+            if initial_cfg.auto_check_update {
+                let ota_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    let (manifest_url, proxy_port) = {
+                        let Some(st) = ota_app.try_state::<RuntimeState>() else { return };
+                        let cfg = st.config.lock().unwrap();
+                        if !cfg.auto_check_update {
+                            return;
+                        }
+                        (cfg.update_manifest_url.clone(), st.mihomo.is_running().then_some(cfg.daily_port))
+                    };
+                    if let Ok(Ok(res)) = tauri::async_runtime::spawn_blocking(move || {
+                        updater::check_for_update(&manifest_url, proxy_port)
+                    })
+                    .await
+                    {
+                        if res.has_update {
+                            if let Some(st) = ota_app.try_state::<RuntimeState>() {
+                                st.gatekeeper.push_log(
+                                    "info",
+                                    format!("发现 HopWay 新版本 v{}（当前 v{}），可在「设置」中一键升级", res.latest_version, res.current_version),
+                                );
+                            }
+                            let _ = ota_app.emit("hopway:ota-available", res);
+                        }
+                    }
+                });
+            }
+
             // Background 1s real-time Mihomo traffic & connection telemetry emitter for the Dashboard waveform HUD
             let traffic_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2423,21 +2531,152 @@ pub fn run() {
             {
                 let status_item = MenuItem::with_id(app, "status", "⚪ Net Cage：内核已停止", false, None::<&str>)?;
                 let route_item = MenuItem::with_id(app, "route", "链路：待配置", false, None::<&str>)?;
-                let main_item = MenuItem::with_id(app, "main", "打开主窗口", true, None::<&str>)?;
-                let widget_item = MenuItem::with_id(app, "widget", "显示悬浮窗", true, None::<&str>)?;
-                let hide_item = MenuItem::with_id(app, "hide", "隐藏悬浮窗", true, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", "退出 HopWay（同步关闭 AI Cage 应用）", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&status_item, &route_item, &main_item, &widget_item, &hide_item, &quit_item])?;
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                let core_item = MenuItem::with_id(app, "toggle_core", "▶ 启动双跳护航", true, None::<&str>)?;
+                let probe_item = MenuItem::with_id(app, "probe_now", "🛡 立即复检出口 IP", true, None::<&str>)?;
+                let mode_rule_item = MenuItem::with_id(app, "mode_rule", "● 智能分流（国内直连）", true, None::<&str>)?;
+                let mode_global_item = MenuItem::with_id(app, "mode_global", "   全局静态", true, None::<&str>)?;
+                let mode_direct_item = MenuItem::with_id(app, "mode_direct", "   直连", true, None::<&str>)?;
+                let mode_submenu = Submenu::with_items(app, "🌐 出站模式", true, &[&mode_rule_item, &mode_global_item, &mode_direct_item])?;
+                let sysproxy_item = MenuItem::with_id(app, "toggle_sysproxy", "○ 系统代理：已关闭", true, None::<&str>)?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
+                let main_item = MenuItem::with_id(app, "main", "🖥 打开 HopWay 主界面", true, None::<&str>)?;
+                let widget_item = MenuItem::with_id(app, "toggle_widget", "📌 显示贴边小组件", true, None::<&str>)?;
+                let sep3 = PredefinedMenuItem::separator(app)?;
+                let quit_item = MenuItem::with_id(app, "quit", "⏻ 退出 HopWay（同步关闭 AI Cage）", true, None::<&str>)?;
+                let menu = Menu::with_items(
+                    app,
+                    &[
+                        &status_item,
+                        &route_item,
+                        &sep1,
+                        &core_item,
+                        &probe_item,
+                        &mode_submenu,
+                        &sysproxy_item,
+                        &sep2,
+                        &main_item,
+                        &widget_item,
+                        &sep3,
+                        &quit_item,
+                    ],
+                )?;
 
                 let tray = TrayIconBuilder::new()
                     .icon(tray_icon_img)
                     .tooltip("HopWay · Net Cage")
                     .menu(&menu)
-                    .show_menu_on_left_click(true)
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main(tray.app_handle().clone());
+                        }
+                    })
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "main" => show_main(app.clone()),
-                        "widget" => show_widget(app.clone()),
-                        "hide" => hide_widget(app.clone()),
+                        "toggle_widget" => {
+                            if let Some(w) = app.get_webview_window("widget") {
+                                let vis = w.is_visible().unwrap_or(false);
+                                if vis {
+                                    let _ = w.hide();
+                                } else {
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                            if let Some(st) = app.try_state::<RuntimeState>() {
+                                let cfg_now = st.config.lock().unwrap().clone();
+                                let snap_now = st.gatekeeper.snapshot();
+                                update_tray(app, &cfg_now, &snap_now);
+                            }
+                        }
+                        "probe_now" => {
+                            if let Some(st) = app.try_state::<RuntimeState>() {
+                                st.gatekeeper.trigger_probe();
+                            }
+                        }
+                        "toggle_core" => {
+                            let app_c = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let Some(st) = app_c.try_state::<RuntimeState>() else { return };
+                                if st.mihomo.is_running() {
+                                    let mihomo = Arc::clone(&st.mihomo);
+                                    let _ = tauri::async_runtime::spawn_blocking(move || mihomo.stop()).await;
+                                    let cfg = st.config.lock().unwrap().clone();
+                                    st.sysproxy.restore_on_exit();
+                                    st.sysproxy.disable_if_pointing_to(cfg.daily_port);
+                                    sysproxy::flush_system_dns();
+                                    sync_watchdog(&st, &cfg);
+                                    st.gatekeeper.push_log("info", "已通过托盘菜单停止内置 Mihomo 内核，已恢复直连并刷新 DNS");
+                                    emit_overview(&app_c, &st);
+                                } else if let Ok(dir) = app_data_dir(&app_c) {
+                                    let cfg = st.config.lock().unwrap().clone();
+                                    let mihomo = Arc::clone(&st.mihomo);
+                                    let c = cfg.clone();
+                                    if tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir))
+                                        .await
+                                        .map(|r| r.is_ok())
+                                        .unwrap_or(false)
+                                    {
+                                        if cfg.system_proxy_enabled {
+                                            let _ = st.sysproxy.set_enabled(true, cfg.daily_port);
+                                        }
+                                        sync_watchdog(&st, &cfg);
+                                        st.gatekeeper.push_log("ok", "已通过托盘菜单启动内置 Mihomo 内核");
+                                        emit_overview(&app_c, &st);
+                                    }
+                                }
+                            });
+                        }
+                        "toggle_sysproxy" => {
+                            if let (Some(st), Ok(path)) = (app.try_state::<RuntimeState>(), config_file(app)) {
+                                let (port, next_on) = {
+                                    let cfg = st.config.lock().unwrap();
+                                    let cur = sysproxy::read_status(cfg.daily_port).matches_hopway;
+                                    (cfg.daily_port, !cur)
+                                };
+                                if st.sysproxy.set_enabled(next_on, port).is_ok() {
+                                    {
+                                        let mut cfg = st.config.lock().unwrap();
+                                        cfg.system_proxy_enabled = next_on;
+                                        let _ = store::save(&path, &cfg);
+                                    }
+                                    st.gatekeeper.push_log("info", if next_on { "已通过托盘开启系统代理" } else { "已通过托盘关闭系统代理" });
+                                    emit_overview(app, &st);
+                                }
+                            }
+                        }
+                        mode_id @ ("mode_rule" | "mode_global" | "mode_direct") => {
+                            let mode = match mode_id {
+                                "mode_global" => "global",
+                                "mode_direct" => "direct",
+                                _ => "rule",
+                            };
+                            let app_c = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let (Some(st), Ok(path), Ok(dir)) = (app_c.try_state::<RuntimeState>(), config_file(&app_c), app_data_dir(&app_c)) else { return };
+                                let cfg = {
+                                    let mut c = st.config.lock().unwrap();
+                                    if c.daily_mode == mode { return; }
+                                    c.daily_mode = mode.to_owned();
+                                    let _ = store::save(&path, &c);
+                                    c.clone()
+                                };
+                                if st.mihomo.is_running() {
+                                    let mihomo = Arc::clone(&st.mihomo);
+                                    let c = cfg.clone();
+                                    let _ = tauri::async_runtime::spawn_blocking(move || mihomo.start_or_restart(&c, &dir)).await;
+                                }
+                                sync_watchdog(&st, &cfg);
+                                st.gatekeeper.push_log("info", format!("已通过托盘切换出站模式：{mode}"));
+                                emit_overview(&app_c, &st);
+                            });
+                        }
                         "quit" => {
                             if let Some(st) = app.try_state::<RuntimeState>() {
                                 cleanup_on_exit(&st);
@@ -2452,6 +2691,12 @@ pub fn run() {
                     tray,
                     status_item,
                     route_item,
+                    core_item,
+                    sysproxy_item,
+                    mode_rule_item,
+                    mode_global_item,
+                    mode_direct_item,
+                    widget_item,
                     last_visual: Some(tray_icon::TrayVisualState::Stopped),
                     last_tooltip: "HopWay · Net Cage".into(),
                 });
@@ -2552,6 +2797,8 @@ pub fn run() {
             remove_firewall_lock,
             clear_all_firewall_locks,
             import_portable_seed,
+            check_update,
+            download_and_install_update,
             launch_android_ai_app,
             launch_caged,
             show_main,

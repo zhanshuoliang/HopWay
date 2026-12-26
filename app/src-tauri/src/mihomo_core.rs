@@ -128,6 +128,20 @@ const AI_STATIC_LOCKED_DOMAINS: &[&str] = &[
     "ippure.com",
 ];
 
+/// Social media platforms (Meta / Instagram / Threads) that aggressively rate-limit (HTTP 429)
+/// commercial static ISP subnets. In `rule` mode, route them via `HopWay-Relay` so daily social
+/// browsing works smoothly without polluting the dedicated AI static exit IP.
+const SOCIAL_RELAY_DOMAINS: &[&str] = &[
+    "instagram.com",
+    "cdninstagram.com",
+    "threads.net",
+    "threads.com",
+    "facebook.com",
+    "fbcdn.net",
+    "fbsbx.com",
+    "meta.com",
+];
+
 /// Generic OS shells & language runtimes that must NEVER be pinned globally by `PROCESS-NAME`
 /// even if a user creates a custom AI Cage launcher entry pointing at a terminal/interpreter.
 const GENERIC_SYSTEM_PROCESSES: &[&str] = &[
@@ -867,6 +881,11 @@ pub fn generate_config_yaml_ext(
                     "qcloud.com", "bytedance.com", "xiaomi.com", "gitee.com",
                 ] {
                     rules.push(vs(&format!("DOMAIN-SUFFIX,{suffix},DIRECT")));
+                }
+            }
+            if !relay_names.is_empty() {
+                for domain in SOCIAL_RELAY_DOMAINS {
+                    rules.push(vs(&format!("DOMAIN-SUFFIX,{domain},{GROUP_RELAY}")));
                 }
             }
             push_tun_udp_guards(&mut rules);

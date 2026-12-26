@@ -419,6 +419,64 @@ mod imp {
             Err(format!("未能打开应用「{package_name}」，请确认已安装"))
         }
     }
+
+    pub fn download_file(url: &str, dest_path: &Path, proxy_port: Option<u16>) -> Result<(), String> {
+        let dst_str = dest_path.to_string_lossy().into_owned();
+        let port_arg = proxy_port.map(i32::from).unwrap_or(0);
+        let err_msg = with_bridge(|env, cls, ctx| {
+            let jurl = env.new_string(url).map_err(|e| format!("构造 URL 失败：{e}"))?;
+            let jdst = env.new_string(&dst_str).map_err(|e| format!("构造路径失败：{e}"))?;
+            let val = env
+                .call_static_method(
+                    cls,
+                    "downloadFile",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+                    &[
+                        JValue::Object(ctx),
+                        JValue::Object(&jurl),
+                        JValue::Object(&jdst),
+                        JValue::Int(port_arg),
+                    ],
+                )
+                .map_err(|e| format!("调用 Android 下载失败：{e}"))?
+                .l()
+                .map_err(|e| format!("Android 下载返回无效：{e}"))?;
+            if val.is_null() {
+                return Ok(String::new());
+            }
+            let s: String = env
+                .get_string(&JString::from(val))
+                .map_err(|e| format!("读取下载结果失败：{e}"))?
+                .into();
+            Ok(s)
+        })?;
+        if err_msg.trim().is_empty() {
+            Ok(())
+        } else {
+            Err(err_msg)
+        }
+    }
+
+    pub fn install_apk(apk_path: &Path) -> Result<(), String> {
+        let path_str = apk_path.to_string_lossy().into_owned();
+        let ok = with_bridge(|env, cls, ctx| {
+            let jpath = env.new_string(&path_str).map_err(|e| format!("构造 APK 路径失败：{e}"))?;
+            env.call_static_method(
+                cls,
+                "installApk",
+                "(Landroid/content/Context;Ljava/lang/String;)Z",
+                &[JValue::Object(ctx), JValue::Object(&jpath)],
+            )
+            .map_err(|e| format!("调用系统安装器失败：{e}"))?
+            .z()
+            .map_err(|e| format!("安装器返回无效：{e}"))
+        })?;
+        if ok {
+            Ok(())
+        } else {
+            Err("未能调起 Android 安装器，请在系统设置中允许 HopWay「安装未知应用」".into())
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -460,4 +518,16 @@ pub fn list_installed_ai_apps(_enabled_pkgs: &[String]) -> Vec<AndroidAiAppStatu
 #[cfg(not(target_os = "android"))]
 pub fn launch_android_app(_package_name: &str) -> Result<(), String> {
     Err("仅 Android 平台支持打开手机应用".into())
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub fn download_file(_url: &str, _dest_path: &Path, _proxy_port: Option<u16>) -> Result<(), String> {
+    Err("仅 Android 平台支持此下载通道".into())
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub fn install_apk(_apk_path: &Path) -> Result<(), String> {
+    Err("仅 Android 平台支持安装 APK".into())
 }
